@@ -1,0 +1,153 @@
+project:
+  name: fov_sufmnet
+  seed: 42
+  device: auto            # auto -> cuda if available else cpu
+
+data:
+  # Real layout: data/<class_dir>/<date>/<stem>.png + <stem>.csv
+  root: data
+  scan_recursive: true
+  metadata_csv: outputs/metadata.csv
+  # Map dataset folder name -> class label name (class id taken from `classes` order)
+  class_dir_map:
+    dove: dove
+    ph4p: uav
+  image_exts: [".png", ".jpg", ".jpeg", ".tif", ".tiff"]
+  spectrum_ext: ".csv"
+
+  classes:
+    - dove
+    - uav
+
+  num_classes: 2
+
+split:
+  method: stratified
+  train_ratio: 0.7
+  val_ratio: 0.15
+  test_ratio: 0.15
+  num_seeds: 3
+  use_cross_validation: false
+  k_folds: 5
+
+image:
+  original_width: 640
+  original_height: 512
+  camera_fov_h_deg: 5.5
+  camera_fov_v_deg: 4.4
+  spectrometer_fov_deg: 0.5
+  roi_size: 58
+  roi_ablation_sizes: [48, 58, 64, 72]
+  resize_to: 64
+  channels: 1
+  normalize: zscore
+
+spectrum:
+  axis_name: wavenumber
+  range_min: 500
+  range_max: 2500
+
+  # Keep native sampling length inside [500,2500] (~16000 bands). Do NOT resample to 1024.
+  target_length: null
+  expected_full_bands_after_crop: 16000
+  csv_axis_column_candidates: ["SampleWave", "wavenumber", "Wavenumber", "wave", "x"]
+  csv_value_column_candidates: ["SampleDN", "intensity", "Intensity", "dn", "y"]
+
+  align_method: native
+  allow_reference_axis_interpolation_if_needed: true
+  reference_axis_source: train_first_sample
+  axis_tolerance: 0.5
+  smoothing:
+    enabled: true
+    method: savitzky_golay
+    window_length: 11
+    polyorder: 3
+
+  normalization: snv
+  minmax_for_chi2: true
+
+augmentation:
+  image:
+    enabled: true
+    random_shift_pixels: 4
+    random_rotation_deg: 8
+    random_scale_min: 0.9
+    random_scale_max: 1.1
+    brightness_contrast: true
+    gaussian_noise: true
+    gaussian_blur: true
+
+  spectrum:
+    enabled: true
+    gaussian_noise_std: 0.005
+    amplitude_scale_min: 0.95
+    amplitude_scale_max: 1.05
+    baseline_shift_std: 0.01
+    axis_jitter_points: 2
+
+band_selection:
+  enabled: true
+  method: chi2
+  candidate_methods: ["none", "pca", "chi2", "mutual_info", "learnable_attention", "chi2_attention"]
+  top_k: 660
+  top_k_list: [128, 256, 512, 660, 768, 1024]
+  fit_on_train_only: true
+
+unmixing:
+  enabled: true
+  method: nmf
+  n_components: 3
+  n_components_list: [2, 3, 4, 5]
+  fit_on_train_only: true
+  append_abundance: true
+  append_reconstructed_target: false
+  max_iter: 500
+
+model:
+  name: fov_sufmnet
+  image_encoder: lightweight_resnet_cbam
+  spectral_encoder: cnn1d_transformer
+  fusion: gated_cross_attention
+  feature_dim: 256
+  dropout: 0.3
+  use_band_attention: true
+
+train:
+  batch_size: 16
+  epochs: 150
+  lr: 0.0003
+  weight_decay: 0.0001
+  optimizer: adamw
+  scheduler: cosine
+  early_stopping_patience: 25
+  label_smoothing: 0.05
+  num_workers: 0
+
+metrics:
+  - accuracy
+  - precision
+  - recall
+  - macro_f1
+  - confusion_matrix
+  - auc
+
+visualization:
+  num_samples_per_class: 3
+  include_misclassified: true
+  feature_map_layers:
+    - image_encoder.stage2
+    - image_encoder.stage3
+  feature_map_channels: 8
+  gradcam_method: gradcamplusplus
+  save_dpi: 300
+
+output:
+  root: outputs
+  checkpoints: outputs/checkpoints
+  tables: outputs/tables
+  figures: outputs/figures
+  cache: outputs/cache
+  # When false, no checkpoint / pipeline / split artifacts are written to disk.
+  # Note: eval_main.py and visualize_main.py require these artifacts, so enable
+  # this (or pass --save-checkpoints to train_main.py) before running them.
+  save_checkpoints: false

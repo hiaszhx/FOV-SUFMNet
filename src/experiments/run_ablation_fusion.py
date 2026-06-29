@@ -1,0 +1,73 @@
+"""Fusion ablation: concat / late / gated / cross-attention / gated cross-attention.
+
+Usage:
+    python -m src.experiments.run_ablation_fusion --config configs/default.yaml
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from src.config import load_config  # noqa: E402
+from src.data.build_metadata import load_metadata  # noqa: E402
+from src.experiments.common import (  # noqa: E402
+    METRIC_KEYS,
+    aggregate,
+    prepare,
+    train_eval_dl,
+)
+from src.utils.logging import get_logger  # noqa: E402
+from src.utils.paths import ensure_dir, select_device  # noqa: E402
+from src.utils.progress import Progress  # noqa: E402
+
+logger = get_logger()
+
+FUSIONS = ["concat", "late", "gated", "gated_cross_attention"]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default="configs/default.yaml")
+    parser.add_argument("--num-seeds", type=int, default=None)
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    device = select_device(cfg.project.device)
+    df = load_metadata(cfg)
+    base = int(cfg.project.seed)
+    num_seeds = args.num_seeds if args.num_seeds is not None else int(cfg.split.num_seeds)
+    seeds = [base + i for i in range(num_seeds)]
+
+    prepared = [(s, *prepare(cfg, df, s)) for s in seeds]
+
+    table = []
+    progress = Progress(len(FUSIONS) * len(seeds), title="融合消融")
+    for fusion in FUSIONS:
+        rows = []
+        for seed, splits, pipeline in prepared:
+            progress.step(desc=f"fusion={fusion} | seed={seed}")
+            rows.append(
+                train_eval_dl(
+                    cfg, df, seed, modality="both", fusion=fusion,
+                    device=device, splits=splits, pipeline=pipeline,
+                )
+            )
+        summary = aggregate(rows)
+        summary["fusion"] = fusion
+        table.append(summary)
+        logger.info("fusion=%-24s f1=%s", fusion, summary.get("macro_f1"))
+    progress.done()
+
+    out = pd.DataFrame(table)[["fusion"] + METRIC_KEYS]
+    out_path = Path(ensure_dir(cfg.output.tables)) / "ablation_fusion.csv"
+    out.to_csv(out_path, index=False)
+    logger.info("Wrote %s", out_path)
+
+
+if __name__ == "__main__":
+    main()

@@ -51,6 +51,30 @@ def save_band_importance(
         df.to_csv(out_csv, index=False)
 
 
+def save_band_attention(
+    wavenumbers: np.ndarray,
+    weights: np.ndarray,
+    out_png: str | Path,
+    out_csv: str | Path | None = None,
+    dpi: int = 300,
+) -> None:
+    """Plot the learned band-attention weights over the selected bands."""
+    fig, ax = plt.subplots(figsize=(8, 3))
+    x = wavenumbers if wavenumbers is not None and len(wavenumbers) == len(weights) else np.arange(len(weights))
+    ax.plot(x, weights, lw=0.7, color="purple")
+    ax.fill_between(x, 0, weights, color="purple", alpha=0.2)
+    ax.set_xlabel("Wavenumber (cm$^{-1}$)")
+    ax.set_ylabel("Attention weight")
+    ax.set_title("Learned band attention")
+    fig.tight_layout()
+    Path(out_png).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_png, dpi=dpi)
+    plt.close(fig)
+
+    if out_csv is not None:
+        pd.DataFrame({"wavenumber": x, "weight": weights}).to_csv(out_csv, index=False)
+
+
 def save_endmembers(
     axis: np.ndarray,
     endmembers: np.ndarray,

@@ -132,6 +132,7 @@ metrics:
   - auc
 
 visualization:
+  run_during_train: true   # generate feature maps / Grad-CAM / spectral plots during training
   num_samples_per_class: 3
   include_misclassified: true
   feature_map_layers:

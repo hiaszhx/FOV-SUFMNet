@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.config import load_config, to_plain_dict  # noqa: E402
 from src.data.augment import build_augmenters  # noqa: E402
 from src.data.build_metadata import load_metadata  # noqa: E402
+from src.interpret.visualize import generate_visualizations  # noqa: E402
 from src.models.build import build_model  # noqa: E402
 from src.train.datamodule import (  # noqa: E402
     build_dataset,
@@ -26,6 +27,7 @@ from src.train.datamodule import (  # noqa: E402
 )
 from src.train.trainer import Trainer, evaluate  # noqa: E402
 from src.train.metrics import plot_confusion_matrix  # noqa: E402
+from src.train.profiling import profile_model  # noqa: E402
 from src.utils.logging import get_logger  # noqa: E402
 from src.utils.paths import ensure_dir, resolve_path  # noqa: E402
 from src.utils.progress import Progress  # noqa: E402
@@ -36,7 +38,7 @@ logger = get_logger()
 METRIC_KEYS = ["accuracy", "precision", "recall", "macro_f1", "auc"]
 
 
-def run_seed(cfg, df, seed, device, save_artifacts: bool, save_checkpoints: bool):
+def run_seed(cfg, df, seed, device, save_artifacts: bool, save_checkpoints: bool, visualize: bool):
     set_seed(seed)
     splits = make_splits(cfg, df, seed)
     pipeline = fit_pipeline(cfg, splits["train"])
@@ -100,6 +102,40 @@ def run_seed(cfg, df, seed, device, save_artifacts: bool, save_checkpoints: bool
         )
         logger.info("Saved confusion matrix -> %s", fig_path)
 
+        # Efficiency metrics (params / FLOPs / inference latency).
+        try:
+            sample = test_ds[0]
+            sample_inputs = (
+                sample["image"].unsqueeze(0).to(device),
+                sample["spectrum"].unsqueeze(0).to(device),
+                sample["abundance"].unsqueeze(0).to(device),
+            )
+            eff = profile_model(model, sample_inputs, device)
+            eff_row = {
+                "model": cfg.model.name,
+                "params": eff["params"],
+                "flops": eff["flops"],
+                "latency_ms": eff["latency_ms"],
+            }
+            pd.DataFrame([eff_row]).to_csv(
+                Path(ensure_dir(cfg.output.tables)) / "efficiency.csv", index=False
+            )
+            logger.info(
+                "Efficiency | params=%s FLOPs=%s latency=%.3fms",
+                eff["params"],
+                eff["flops"],
+                eff["latency_ms"] if eff["latency_ms"] is not None else float("nan"),
+            )
+        except Exception as exc:
+            logger.warning("Profiling failed (continuing): %s", exc)
+
+        # Interpretability runs on the in-memory model, independent of checkpoint saving.
+        if visualize:
+            try:
+                generate_visualizations(cfg, model, pipeline, splits["test"], device, seed)
+            except Exception as exc:
+                logger.warning("Visualization failed (continuing): %s", exc)
+
         if save_checkpoints:
             ckpt_dir = ensure_dir(cfg.output.checkpoints)
             cache_dir = ensure_dir(cfg.output.cache)
@@ -132,12 +168,20 @@ def main() -> None:
     parser.add_argument(
         "--save-checkpoints",
         action="store_true",
-        help="Persist checkpoint/pipeline/splits (overrides config; needed for eval/visualize).",
+        help="Persist checkpoint/pipeline/splits (overrides config; needed for standalone eval/visualize).",
+    )
+    parser.add_argument(
+        "--no-visualize",
+        action="store_true",
+        help="Disable the interpretability visualizations produced during training.",
     )
     args = parser.parse_args()
 
     cfg = load_config(args.config)
     save_checkpoints = bool(args.save_checkpoints or cfg.output.get("save_checkpoints", False))
+    visualize = (not args.no_visualize) and bool(
+        cfg.visualization.get("run_during_train", True)
+    )
     device = _select_device(cfg)
     logger.info("Device: %s", device)
 
@@ -154,6 +198,7 @@ def main() -> None:
             cfg, df, seed, device,
             save_artifacts=(i == 0),
             save_checkpoints=save_checkpoints,
+            visualize=visualize,
         )
         metrics["seed"] = seed
         rows.append(metrics)

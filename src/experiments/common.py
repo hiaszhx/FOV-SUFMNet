@@ -11,7 +11,9 @@ import pandas as pd
 from ..config import Config
 from ..data.augment import build_augmenters
 from ..models.build import build_model
+from ..models.single_modal import build_single_modal
 from ..train.datamodule import build_dataset, build_loader, fit_pipeline, make_splits
+from ..train.profiling import count_parameters
 from ..train.trainer import Trainer, evaluate
 from ..utils.seed import set_seed
 
@@ -48,11 +50,17 @@ def train_eval_dl(
     roi_size: int | None = None,
     device: str = "cpu",
     image_encoder: str | None = None,
+    single_modal: str | None = None,
     use_augment: bool = True,
     splits=None,
     pipeline=None,
 ) -> dict:
-    """Train a (possibly ablated) model for one seed and return test metrics."""
+    """Train a (possibly ablated) model for one seed and return test metrics.
+
+    ``single_modal`` (``"mlp"`` / ``"cnn1d"``) builds a standalone spectral
+    baseline instead of the main fusion model. The returned dict also includes
+    ``params`` (trainable parameter count).
+    """
     if splits is None or pipeline is None:
         splits, pipeline = prepare(cfg, df, seed)
 
@@ -72,20 +80,30 @@ def train_eval_dl(
     val_loader = build_loader(val_ds, cfg, shuffle=False, seed=seed)
     test_loader = build_loader(test_ds, cfg, shuffle=False, seed=seed)
 
-    model = build_model(
-        cfg,
-        num_bands=pipeline.spectrum_dim,
-        abundance_dim=pipeline.abundance_dim,
-        modality=modality,
-        fusion=fusion,
-    )
-    if image_encoder is not None:
-        _swap_image_encoder(model, image_encoder, cfg)
+    if single_modal is not None:
+        model = build_single_modal(
+            single_modal,
+            num_bands=pipeline.spectrum_dim,
+            num_classes=int(cfg.data.num_classes),
+            dropout=float(cfg.model.dropout),
+        )
+    else:
+        model = build_model(
+            cfg,
+            num_bands=pipeline.spectrum_dim,
+            abundance_dim=pipeline.abundance_dim,
+            modality=modality,
+            fusion=fusion,
+        )
+        if image_encoder is not None:
+            _swap_image_encoder(model, image_encoder, cfg)
 
     trainer = Trainer(model, cfg, device)
     trainer.fit(train_loader, val_loader)
     metrics = evaluate(model, test_loader, device, int(cfg.data.num_classes))
-    return {k: metrics[k] for k in METRIC_KEYS}
+    out = {k: metrics[k] for k in METRIC_KEYS}
+    out["params"] = count_parameters(model)
+    return out
 
 
 def _swap_image_encoder(model, name: str, cfg: Config) -> None:

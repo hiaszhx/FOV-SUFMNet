@@ -40,15 +40,17 @@ SKLEARN_BASELINES = [
     ("NMF abundance+SVM", "nmf_svm"),
 ]
 
-# (display name, modality, fusion, image_encoder)
+# Each entry: display name + kwargs forwarded to train_eval_dl.
 DL_BASELINES = [
-    ("1D-CNN+Transformer (spectrum)", "spectrum", None, None),
-    ("LightweightResNet (ROI)", "image", None, None),
-    ("ResNet18 (ROI)", "image", None, "resnet18"),
-    ("Concat Fusion", "both", "concat", None),
-    ("Late Fusion", "both", "late", None),
-    ("Gated Fusion", "both", "gated", None),
-    ("Gated Cross-Attention", "both", "gated_cross_attention", None),
+    ("MLP (spectrum)", {"single_modal": "mlp"}),
+    ("1D-CNN (spectrum)", {"single_modal": "cnn1d"}),
+    ("Spectral Transformer (spectrum)", {"modality": "spectrum"}),
+    ("LightweightResNet (ROI)", {"modality": "image"}),
+    ("ResNet18 (ROI)", {"modality": "image", "image_encoder": "resnet18"}),
+    ("Concat Fusion", {"modality": "both", "fusion": "concat"}),
+    ("Late Fusion", {"modality": "both", "fusion": "late"}),
+    ("Gated Fusion", {"modality": "both", "fusion": "gated"}),
+    ("Gated Cross-Attention", {"modality": "both", "fusion": "gated_cross_attention"}),
 ]
 
 
@@ -83,29 +85,32 @@ def main() -> None:
             rows.append(run_sklearn_baseline(key, feats, num_classes))
         summary = aggregate(rows)
         summary["method"] = disp
+        summary["params"] = ""
         table.append(summary)
         logger.info("%-30s f1=%s", disp, summary.get("macro_f1"))
 
     # Deep baselines (reuse the prepared split/pipeline per seed).
-    for disp, modality, fusion, enc in DL_BASELINES:
+    for disp, kwargs in DL_BASELINES:
         rows = []
         for seed, splits, pipeline, _ in feats_per_seed:
             progress.step(desc=f"{disp} | seed={seed}")
             rows.append(
                 train_eval_dl(
-                    cfg, df, seed,
-                    modality=modality, fusion=fusion, image_encoder=enc,
-                    device=device, splits=splits, pipeline=pipeline,
+                    cfg, df, seed, device=device,
+                    splits=splits, pipeline=pipeline, **kwargs,
                 )
             )
         summary = aggregate(rows)
         summary["method"] = disp
+        summary["params"] = int(rows[0].get("params", 0))
         table.append(summary)
-        logger.info("%-30s f1=%s", disp, summary.get("macro_f1"))
+        logger.info(
+            "%-30s f1=%s params=%s", disp, summary.get("macro_f1"), summary.get("params")
+        )
 
     progress.done()
 
-    out = pd.DataFrame(table)[["method"] + METRIC_KEYS]
+    out = pd.DataFrame(table)[["method"] + METRIC_KEYS + ["params"]]
     tables_dir = ensure_dir(cfg.output.tables)
     out_path = Path(tables_dir) / "baselines.csv"
     out.to_csv(out_path, index=False)

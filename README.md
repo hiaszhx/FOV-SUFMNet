@@ -39,19 +39,22 @@ See `requirements.txt`.
 # 1. Build metadata.csv (pairs images + spectra, parses labels)
 python scripts/prepare_data.py --config configs/default.yaml
 
-# 2. Train the main model (multi-seed, reports mean +/- std)
-#    Checkpoints are NOT saved by default; add --save-checkpoints (or set
-#    output.save_checkpoints: true) to persist artifacts for eval/visualize.
-python scripts/train_main.py --config configs/default.yaml --save-checkpoints
+# 2. Train the main model (multi-seed, reports mean +/- std).
+#    Interpretability figures (feature maps / Grad-CAM / spectral plots) are
+#    generated automatically during training. Add --no-visualize to skip them.
+python scripts/train_main.py --config configs/default.yaml
 
-# 3. Evaluate the saved checkpoint on its held-out test split
+# 3. (Optional) Persist a checkpoint for standalone eval/visualize later
+python scripts/train_main.py --config configs/default.yaml --save-checkpoints
 python scripts/eval_main.py --config configs/default.yaml \
     --checkpoint outputs/checkpoints/best_macro_f1.pth
 ```
 
-> Checkpoint saving is controlled by `output.save_checkpoints` (default `false`).
-> `eval_main.py` and `visualize_main.py` require these artifacts, so train with
-> `--save-checkpoints` (or enable the config flag) before running them.
+> Visualizations run during training on the in-memory model (see
+> `visualization.run_during_train`), independent of checkpoint saving.
+> Checkpoint saving is controlled by `output.save_checkpoints` (default `false`);
+> the standalone `eval_main.py` / `visualize_main.py` scripts require those
+> artifacts, so train with `--save-checkpoints` before running them.
 
 Outputs are written under `outputs/`:
 
@@ -97,9 +100,49 @@ scripts/                    # prepare_data, train_main, eval_main, visualize_mai
 configs/default.yaml
 ```
 
-## Roadmap (post-MVP)
+## Comparison, ablations & cross-validation
 
-- Train-time image + spectrum augmentation.
-- Baselines: sklearn (SVM/RF/KNN/PCA+SVM/chi2+SVM/NMF+SVM), single-modal DL, fusion variants.
+> Full run instructions, code entry points, and output mapping are documented in
+> [EXPERIMENTS.md](EXPERIMENTS.md).
+
+One-click: run the whole suite and consolidate all result tables into
+`outputs/tables/SUMMARY.md`:
+
+```bash
+python scripts/run_all.py --config configs/default.yaml          # full suite
+python scripts/run_all.py --num-seeds 1                          # quick smoke run
+python scripts/run_all.py --with-cv                              # also 5-fold CV
+python scripts/run_all.py --summary-only                         # rebuild summary only
+```
+
+```bash
+# Classical + deep baselines (sklearn SVM/RF/KNN/PCA+SVM/chi2+SVM/NMF+SVM,
+# MLP / 1D-CNN / Spectral Transformer / ResNet / ResNet18 / fusion variants)
+python scripts/run_baselines.py --config configs/default.yaml   # -> outputs/tables/baselines.csv
+
+# 5-fold stratified cross-validation (supplementary)
+python scripts/run_cv.py --config configs/default.yaml          # -> outputs/tables/cv_results.csv
+
+# Ablations (one factor each)
+python -m src.experiments.run_ablation_roi       --config configs/default.yaml
+python -m src.experiments.run_ablation_band      --config configs/default.yaml
+python -m src.experiments.run_ablation_unmixing  --config configs/default.yaml
+python -m src.experiments.run_ablation_fusion    --config configs/default.yaml
+python -m src.experiments.run_ablation_modality  --config configs/default.yaml
+python -m src.experiments.run_ablation_augment   --config configs/default.yaml
+```
+
+Efficiency metrics (parameters / FLOPs / inference latency) for the main model
+are written to `outputs/tables/efficiency.csv` during training, and a `params`
+column is reported per deep baseline in `baselines.csv`.
+
+## Implemented features
+
+- Train-time image + spectrum augmentation (train-only).
+- Baselines: sklearn (SVM/RF/KNN/PCA+SVM/chi2+SVM/NMF+SVM) + single-modal DL
+  (MLP, 1D-CNN, Spectral Transformer, ResNet, ResNet18) + fusion variants.
 - Ablations: ROI size, band method/K, unmixing, fusion, modality, augmentation.
-- Interpretability: feature-map hooks, Grad-CAM/Grad-CAM++, band importance, NMF endmember/abundance plots.
+- Cross-validation: 5-fold stratified (`run_cv.py`).
+- Efficiency: params / FLOPs (thop) / inference latency.
+- Interpretability: feature-map hooks, Grad-CAM/Grad-CAM++, band importance,
+  learned band-attention weights, NMF endmember/abundance plots.

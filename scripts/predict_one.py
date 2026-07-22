@@ -1,0 +1,229 @@
+"""Predict one image + spectrum pair with a saved FOV-SUFMNet checkpoint.
+
+Usage:
+    python scripts/predict_one.py --config configs/default.yaml \
+        --checkpoint outputs/checkpoints/best_macro_f1_seed42_fold2.pth \
+        --image data/dove/20260424/sample.png \
+        --spectrum data/dove/20260424/sample.csv
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import pandas as pd
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from src.config import load_config  # noqa: E402
+from src.features.pipeline import PreprocessPipeline  # noqa: E402
+from src.models.build import build_model  # noqa: E402
+from src.train.datamodule import build_dataset  # noqa: E402
+from src.utils.paths import resolve_path, select_device  # noqa: E402
+
+DEFAULT_CONFIG = "configs/default.yaml"
+DEFAULT_CHECKPOINT = "outputs/checkpoints/best_macro_f1.pth"
+_PREDICTOR_CACHE: dict[tuple[str, str, str, str], tuple] = {}
+
+
+def _resolve_checkpoint(checkpoint: str | None) -> Path:
+    if checkpoint:
+        return resolve_path(checkpoint)
+
+    preferred = resolve_path(DEFAULT_CHECKPOINT)
+    if preferred.exists():
+        return preferred
+
+    ckpt_dir = resolve_path("outputs/checkpoints")
+    candidates = sorted(ckpt_dir.glob("best_macro_f1_seed*_fold*.pth"))
+    if candidates:
+        return candidates[0]
+    return preferred
+
+
+def _make_sample_row(
+    image,
+    spectrum,
+    sample_id: str | None = None,
+    distance="0",
+    angle="0",
+    pair_mode: str = "exact",
+    pair_delta_ms: float = 0,
+) -> pd.DataFrame:
+    image_path = resolve_path(image)
+    spectrum_path = resolve_path(spectrum)
+    if not image_path.exists():
+        raise FileNotFoundError(f"image not found: {image_path}")
+    if not spectrum_path.exists():
+        raise FileNotFoundError(f"spectrum not found: {spectrum_path}")
+
+    sample_id = sample_id or spectrum_path.stem
+    return pd.DataFrame(
+        [
+            {
+                "sample_id": sample_id,
+                "image_path": str(image_path),
+                "spectrum_path": str(spectrum_path),
+                "label": "",
+                "label_id": 0,
+                "distance": distance,
+                "angle": angle,
+                "code": "",
+                "timestamp": "",
+                "scene_id": "",
+                "class_dir": "",
+                "pair_mode": pair_mode,
+                "pair_delta_ms": pair_delta_ms,
+            }
+        ]
+    )
+
+
+def _load_pipeline(cfg, ckpt: dict, pipeline_arg: str | None) -> PreprocessPipeline:
+    if pipeline_arg:
+        return PreprocessPipeline.load(resolve_path(pipeline_arg))
+
+    seed = int(ckpt.get("seed", cfg.project.seed))
+    fold = ckpt.get("fold")
+    suffix = f"_fold{int(fold)}" if fold is not None else ""
+    pipeline_path = Path(resolve_path(cfg.output.cache)) / f"pipeline_seed{seed}{suffix}.joblib"
+    if not pipeline_path.exists():
+        raise FileNotFoundError(
+            f"pipeline not found: {pipeline_path}. "
+            "Pass --pipeline to use a specific preprocessing pipeline."
+        )
+    return PreprocessPipeline.load(pipeline_path)
+
+
+def _load_predictor(
+    config: str = DEFAULT_CONFIG,
+    checkpoint: str | None = None,
+    pipeline: str | None = None,
+):
+    cfg_path = resolve_path(config)
+    ckpt_path = _resolve_checkpoint(checkpoint)
+    pipeline_key = str(resolve_path(pipeline)) if pipeline else ""
+
+    cfg = load_config(cfg_path)
+    device = select_device(cfg.project.device)
+    cache_key = (str(cfg_path), str(ckpt_path), pipeline_key, device)
+    cached = _PREDICTOR_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    cfg.model.use_context = int(ckpt.get("context_dim", 0)) > 0
+    pipeline_obj = _load_pipeline(cfg, ckpt, pipeline)
+
+    model = build_model(
+        cfg,
+        num_bands=int(ckpt["num_bands"]),
+        abundance_dim=int(ckpt["abundance_dim"]),
+        spectral_prior_dim=int(ckpt.get("spectral_prior_dim", 0)),
+    )
+    model.load_state_dict(ckpt["model_state"])
+    model.to(device).eval()
+
+    predictor = (cfg, device, pipeline_obj, model)
+    _PREDICTOR_CACHE[cache_key] = predictor
+    return predictor
+
+
+def predict_result(
+    img,
+    spec,
+    *,
+    config: str = DEFAULT_CONFIG,
+    checkpoint: str | None = None,
+    pipeline: str | None = None,
+    sample_id: str | None = None,
+    distance="0",
+    angle="0",
+    pair_mode: str = "exact",
+    pair_delta_ms: float = 0,
+) -> dict:
+    """Return prediction details for one image + spectrum pair."""
+    cfg, device, pipeline_obj, model = _load_predictor(config, checkpoint, pipeline)
+    sample_df = _make_sample_row(
+        img,
+        spec,
+        sample_id=sample_id,
+        distance=distance,
+        angle=angle,
+        pair_mode=pair_mode,
+        pair_delta_ms=pair_delta_ms,
+    )
+    dataset = build_dataset(cfg, sample_df, pipeline_obj, train=False)
+    batch = dataset[0]
+
+    with torch.no_grad():
+        logits = model(
+            image=batch["image"].unsqueeze(0).to(device),
+            image_stats=batch["image_stats"].unsqueeze(0).to(device),
+            spectrum=batch["spectrum"].unsqueeze(0).to(device),
+            abundance=batch["abundance"].unsqueeze(0).to(device),
+            spectral_prior=batch["spectral_prior"].unsqueeze(0).to(device),
+            context=batch["context"].unsqueeze(0).to(device),
+        )
+        prob = torch.softmax(logits, dim=1)[0].cpu().numpy()
+
+    classes = list(cfg.data.classes)
+    pred_idx = int(prob.argmax())
+    return {
+        "sample_id": str(sample_df.iloc[0]["sample_id"]),
+        "predicted_class": classes[pred_idx],
+        "predicted_index": pred_idx,
+        "probabilities": {
+            name: float(prob[i]) for i, name in enumerate(classes)
+        },
+    }
+
+
+def predict(img, spec) -> int:
+    """Return 0 or 1 for one image + spectrum pair."""
+    return int(predict_result(img, spec)["predicted_index"])
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default=DEFAULT_CONFIG)
+    parser.add_argument("--checkpoint", default=None)
+    parser.add_argument("--pipeline", default=None, help="Optional explicit pipeline .joblib path.")
+    parser.add_argument("--image", required=True, help="Input infrared image path.")
+    parser.add_argument("--spectrum", required=True, help="Input spectrum CSV path.")
+    parser.add_argument("--sample-id", default=None)
+    parser.add_argument("--distance", default="0")
+    parser.add_argument("--angle", default="0")
+    parser.add_argument("--pair-mode", default="exact")
+    parser.add_argument("--pair-delta-ms", default=0, type=float)
+    parser.add_argument("--json", action="store_true", help="Print JSON instead of text.")
+    args = parser.parse_args()
+
+    result = predict_result(
+        args.image,
+        args.spectrum,
+        config=args.config,
+        checkpoint=args.checkpoint,
+        pipeline=args.pipeline,
+        sample_id=args.sample_id,
+        distance=args.distance,
+        angle=args.angle,
+        pair_mode=args.pair_mode,
+        pair_delta_ms=args.pair_delta_ms,
+    )
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+
+    print(f"sample_id: {result['sample_id']}")
+    print(f"predicted_class: {result['predicted_class']}")
+    for name, value in result["probabilities"].items():
+        print(f"{name}: {value:.6f}")
+
+
+if __name__ == "__main__":
+    main()

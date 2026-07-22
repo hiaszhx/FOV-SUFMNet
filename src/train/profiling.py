@@ -10,6 +10,16 @@ from ..utils.logging import get_logger
 logger = get_logger()
 
 
+def _remove_profiler_buffers(model: torch.nn.Module) -> None:
+    """Remove temporary buffers that THOP registers on model modules."""
+    for module in model.modules():
+        for name in ("total_ops", "total_params"):
+            if name in module._buffers:
+                del module._buffers[name]
+            elif name in module.__dict__:
+                delattr(module, name)
+
+
 def count_parameters(model: torch.nn.Module, trainable_only: bool = True) -> int:
     """Total number of (trainable) parameters."""
     params = (p for p in model.parameters() if (p.requires_grad or not trainable_only))
@@ -19,9 +29,9 @@ def count_parameters(model: torch.nn.Module, trainable_only: bool = True) -> int
 def compute_flops(model: torch.nn.Module, sample_inputs: tuple) -> float | None:
     """Estimate FLOPs for a single forward pass using thop, then fvcore.
 
-    ``sample_inputs`` is a positional tuple matching ``model.forward`` (e.g.
-    ``(image, spectrum, abundance)``). Returns FLOPs (float) or ``None`` if no
-    profiler is available / it fails.
+    ``sample_inputs`` is a positional tuple matching ``model.forward``:
+    ``(image, image_stats, spectrum, abundance, spectral_prior, context)``.
+    Returns FLOPs (float) or ``None`` if no profiler is available / it fails.
     """
     model.eval()
     try:
@@ -31,6 +41,8 @@ def compute_flops(model: torch.nn.Module, sample_inputs: tuple) -> float | None:
         return float(flops)
     except Exception as exc:  # pragma: no cover - profiler optional
         logger.debug("thop FLOPs failed: %s", exc)
+    finally:
+        _remove_profiler_buffers(model)
 
     try:
         from fvcore.nn import FlopCountAnalysis

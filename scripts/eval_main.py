@@ -17,9 +17,10 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.config import load_config  # noqa: E402
+from src.data.build_metadata import load_metadata  # noqa: E402
 from src.features.pipeline import PreprocessPipeline  # noqa: E402
 from src.models.build import build_model  # noqa: E402
-from src.train.datamodule import build_dataset, build_loader  # noqa: E402
+from src.train.datamodule import build_dataset, build_loader, make_splits  # noqa: E402
 from src.train.trainer import evaluate  # noqa: E402
 from src.train.metrics import plot_confusion_matrix  # noqa: E402
 from src.utils.logging import get_logger  # noqa: E402
@@ -41,19 +42,39 @@ def main() -> None:
 
     ckpt = torch.load(resolve_path(args.checkpoint), map_location=device, weights_only=False)
     seed = int(ckpt.get("seed", cfg.project.seed))
+    fold = ckpt.get("fold")
     num_bands = int(ckpt["num_bands"])
     abundance_dim = int(ckpt["abundance_dim"])
+    spectral_prior_dim = int(ckpt.get("spectral_prior_dim", 0))
+    context_dim = int(ckpt.get("context_dim", 0))
+    cfg.model.use_context = context_dim > 0
 
     cache_dir = Path(resolve_path(cfg.output.cache))
-    pipeline = PreprocessPipeline.load(cache_dir / f"pipeline_seed{seed}.joblib")
-    test_df = pd.read_csv(
-        cache_dir / f"split_test_seed{seed}.csv", dtype={"angle": str, "distance": str}
-    )
+    suffix = f"_fold{int(fold)}" if fold is not None else ""
+    pipeline_path = cache_dir / f"pipeline_seed{seed}{suffix}.joblib"
+    pipeline = PreprocessPipeline.load(pipeline_path)
+
+    test_path = cache_dir / f"split_test_seed{seed}{suffix}.csv"
+    fallback_test_path = cache_dir / f"split_test_seed{seed}.csv"
+    if test_path.exists():
+        test_df = pd.read_csv(test_path, dtype={"angle": str, "distance": str})
+    elif fallback_test_path.exists():
+        test_df = pd.read_csv(fallback_test_path, dtype={"angle": str, "distance": str})
+    else:
+        df = load_metadata(cfg)
+        test_df = make_splits(cfg, df, seed)["test"]
+        logger.info("Rebuilt deterministic test split from metadata for seed %d.", seed)
 
     test_ds = build_dataset(cfg, test_df, pipeline, train=False)
-    test_loader = build_loader(test_ds, cfg, shuffle=False, seed=seed)
+    loader_seed = seed + int(fold) if fold is not None else seed
+    test_loader = build_loader(test_ds, cfg, shuffle=False, seed=loader_seed)
 
-    model = build_model(cfg, num_bands=num_bands, abundance_dim=abundance_dim)
+    model = build_model(
+        cfg,
+        num_bands=num_bands,
+        abundance_dim=abundance_dim,
+        spectral_prior_dim=spectral_prior_dim,
+    )
     model.load_state_dict(ckpt["model_state"])
     model.to(device)
 
@@ -70,6 +91,8 @@ def main() -> None:
     tables_dir = ensure_dir(cfg.output.tables)
     row = {k: metrics[k] for k in ["accuracy", "precision", "recall", "macro_f1", "auc"]}
     row["seed"] = seed
+    if fold is not None:
+        row["fold"] = int(fold)
     pd.DataFrame([row]).to_csv(Path(tables_dir) / "eval_main.csv", index=False)
 
     fig_path = (

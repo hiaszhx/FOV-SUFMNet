@@ -14,6 +14,8 @@ data:
     ph4p: uav
   image_exts: [".png", ".jpg", ".jpeg", ".tif", ".tiff"]
   spectrum_ext: ".csv"
+  allow_nearest_timestamp_pairing: true
+  max_pair_time_delta_ms: 100
 
   classes:
     - dove
@@ -41,6 +43,10 @@ image:
   resize_to: 64
   channels: 1
   normalize: zscore
+  multi_scale_enabled: false
+  multi_scale_sizes: [48, 58, 72]
+  local_contrast_enabled: false
+  local_contrast_sigmas: [1.5, 3.0, 6.0]
 
 spectrum:
   axis_name: wavenumber
@@ -103,6 +109,16 @@ unmixing:
   append_reconstructed_target: false
   max_iter: 500
 
+spectral_prior:
+  enabled: true
+  method: extra_trees
+  n_estimators: 800
+  n_jobs: 1
+  max_features: sqrt
+  cv_folds: 5
+  use_abundance: true
+  use_context: false
+
 model:
   name: fov_sufmnet
   image_encoder: lightweight_resnet_cbam
@@ -111,17 +127,63 @@ model:
   feature_dim: 256
   dropout: 0.3
   use_band_attention: true
+  use_spectral_prior: true
+  use_image_stats: false
+  use_context: false
+  mixstyle_enabled: false
+  mixstyle_p: 0.5
+  mixstyle_alpha: 0.1
+
+calibration:
+  prior_probability_fusion: true
+  alpha_grid: [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+  # Historical diagnostic only. Source-class-prior constraints and any
+  # target-batch-dependent calibration are forbidden for the paper main result.
+  entropy_committee:
+    enabled: false
+    ensemble_folds: 5
+    candidate_selection: mean_normalized_entropy
+    assignment: source_prior_constrained
+
+# Paper main result: three complementary, independently deployable probability
+# streams are fused with fixed weights for every sample.  The rule never uses
+# companion samples, target-batch statistics, class quotas, or metadata.
+style_crossfit:
+  enabled: true
+  standard_tag: scf_standard
+  mixstyle_tag: scf_mixstyle
+  crossfit_folds: 5
+  stream_weights:
+    standard: 0.3333333333333333
+    mixstyle: 0.3333333333333333
+    crossfit: 0.3333333333333333
+  inference_scope: sample_only
 
 train:
   batch_size: 16
   epochs: 150
   lr: 0.0003
   weight_decay: 0.0001
+  loss: cross_entropy
+  focal_gamma: 2.0
   optimizer: adamw
   scheduler: cosine
-  early_stopping_patience: 25
-  label_smoothing: 0.05
+  sampler: none
+  sampler_power: 1.0
+  checkpoint_metric: fused_macro_f1
+  checkpoint_auc_f1_floor: null
+  early_stopping_patience: 0
+  label_smoothing: 0.0
+  class_weights: [1.0, 1.2]
+  # Optional small-sample representation regularizers.  Keep at zero for the
+  # published baseline; enable one factor at a time in controlled experiments.
+  supervised_contrastive_weight: 0.0
+  cross_modal_contrastive_weight: 0.0
+  contrastive_temperature: 0.1
   num_workers: 0
+  # The deployable default is one sample-independent model. Cross-fit ensembles
+  # are optional comparisons and must still predict each sample independently.
+  ensemble_folds: 1
 
 metrics:
   - accuracy

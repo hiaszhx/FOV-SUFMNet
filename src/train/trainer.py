@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from ..config import Config
 from ..utils.logging import get_logger
@@ -14,6 +15,71 @@ from ..utils.paths import ensure_parent
 from .metrics import compute_metrics
 
 logger = get_logger()
+
+
+def supervised_contrastive_loss(
+    features: torch.Tensor,
+    labels: torch.Tensor,
+    temperature: float = 0.1,
+) -> torch.Tensor:
+    """Supervised contrastive loss for one or more feature views per sample.
+
+    ``features`` accepts ``[B, D]`` or ``[B, V, D]``.  When multiple views are
+    supplied (image and spectrum in the main model), every same-class view is a
+    positive while the anchor itself is excluded.  Batches without a valid
+    positive return a differentiable zero rather than producing NaNs.
+    """
+    if features.ndim == 2:
+        features = features.unsqueeze(1)
+    if features.ndim != 3:
+        raise ValueError(f"features must have shape [B,D] or [B,V,D], got {features.shape}")
+
+    batch_size, num_views, dim = features.shape
+    z = F.normalize(features, dim=-1).reshape(batch_size * num_views, dim)
+    expanded_labels = labels.view(-1, 1).expand(-1, num_views).reshape(-1)
+    logits = torch.matmul(z, z.T) / max(float(temperature), 1e-6)
+    logits = logits - logits.max(dim=1, keepdim=True).values.detach()
+
+    self_mask = torch.eye(logits.shape[0], dtype=torch.bool, device=logits.device)
+    positive_mask = expanded_labels[:, None].eq(expanded_labels[None, :]) & ~self_mask
+    valid = positive_mask.any(dim=1)
+    if not valid.any():
+        return features.sum() * 0.0
+
+    exp_logits = torch.exp(logits) * (~self_mask)
+    log_prob = logits - torch.log(exp_logits.sum(dim=1, keepdim=True).clamp_min(1e-12))
+    mean_positive_log_prob = (
+        (log_prob * positive_mask).sum(dim=1)
+        / positive_mask.sum(dim=1).clamp_min(1)
+    )
+    return -mean_positive_log_prob[valid].mean()
+
+
+class FocalCrossEntropyLoss(nn.Module):
+    """Cross-entropy with focal reweighting for small hard-sample regimes."""
+
+    def __init__(
+        self,
+        weight: torch.Tensor | None = None,
+        gamma: float = 2.0,
+        label_smoothing: float = 0.0,
+    ):
+        super().__init__()
+        self.register_buffer("weight", weight if weight is not None else None)
+        self.gamma = float(gamma)
+        self.label_smoothing = float(label_smoothing)
+
+    def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        ce = F.cross_entropy(
+            logits,
+            target,
+            weight=self.weight,
+            reduction="none",
+            label_smoothing=self.label_smoothing,
+        )
+        pt = torch.softmax(logits, dim=1).gather(1, target.view(-1, 1)).squeeze(1)
+        focal = (1.0 - pt).clamp_min(0.0).pow(self.gamma)
+        return (focal * ce).mean()
 
 
 def _build_optimizer(model, cfg: Config):
@@ -47,9 +113,25 @@ def evaluate(model, loader, device, num_classes: int) -> dict:
     all_true, all_pred, all_prob = [], [], []
     for batch in loader:
         image = batch["image"].to(device)
+        image_stats = batch.get("image_stats")
+        if image_stats is not None:
+            image_stats = image_stats.to(device)
+        context = batch.get("context")
+        if context is not None:
+            context = context.to(device)
         spectrum = batch["spectrum"].to(device)
         abundance = batch["abundance"].to(device)
-        logits = model(image=image, spectrum=spectrum, abundance=abundance)
+        spectral_prior = batch.get("spectral_prior")
+        if spectral_prior is not None:
+            spectral_prior = spectral_prior.to(device)
+        logits = model(
+            image=image,
+            image_stats=image_stats,
+            spectrum=spectrum,
+            abundance=abundance,
+            spectral_prior=spectral_prior,
+            context=context,
+        )
         prob = torch.softmax(logits, dim=1)
         pred = prob.argmax(dim=1)
         all_true.append(batch["label"].numpy())
@@ -71,15 +153,45 @@ class Trainer:
         self.cfg = cfg
         self.device = device
         self.num_classes = int(cfg.data.num_classes)
-        self.criterion = nn.CrossEntropyLoss(
-            label_smoothing=float(cfg.train.get("label_smoothing", 0.0))
-        )
+        class_weights = cfg.train.get("class_weights", None)
+        if class_weights:
+            if len(class_weights) != self.num_classes:
+                raise ValueError(
+                    "train.class_weights length must match data.num_classes "
+                    f"({len(class_weights)} != {self.num_classes})"
+                )
+            class_weights = torch.tensor(class_weights, dtype=torch.float32, device=device)
+        loss_name = str(cfg.train.get("loss", "cross_entropy")).lower()
+        label_smoothing = float(cfg.train.get("label_smoothing", 0.0))
+        if loss_name == "focal":
+            self.criterion = FocalCrossEntropyLoss(
+                weight=class_weights,
+                gamma=float(cfg.train.get("focal_gamma", 2.0)),
+                label_smoothing=label_smoothing,
+            )
+        elif loss_name in ("cross_entropy", "ce"):
+            self.criterion = nn.CrossEntropyLoss(
+                weight=class_weights,
+                label_smoothing=label_smoothing,
+            )
+        else:
+            raise ValueError(f"unknown train.loss: {loss_name}")
         self.optimizer = _build_optimizer(model, cfg)
         self.scheduler = _build_scheduler(self.optimizer, cfg)
         self.epochs = int(cfg.train.epochs)
         self.patience = int(cfg.train.get("early_stopping_patience", 0))
+        self.contrastive_weight = float(
+            cfg.train.get("supervised_contrastive_weight", 0.0)
+        )
+        self.cross_modal_contrastive_weight = float(
+            cfg.train.get("cross_modal_contrastive_weight", 0.0)
+        )
+        self.contrastive_temperature = float(
+            cfg.train.get("contrastive_temperature", 0.1)
+        )
 
         self.best_macro_f1 = -1.0
+        self.best_key = None
         self.best_state = None
         self.best_epoch = -1
 
@@ -88,20 +200,71 @@ class Trainer:
         total, count = 0.0, 0
         for batch in loader:
             image = batch["image"].to(self.device)
+            image_stats = batch.get("image_stats")
+            if image_stats is not None:
+                image_stats = image_stats.to(self.device)
+            context = batch.get("context")
+            if context is not None:
+                context = context.to(self.device)
             spectrum = batch["spectrum"].to(self.device)
             abundance = batch["abundance"].to(self.device)
+            spectral_prior = batch.get("spectral_prior")
+            if spectral_prior is not None:
+                spectral_prior = spectral_prior.to(self.device)
             labels = batch["label"].to(self.device)
 
             self.optimizer.zero_grad()
-            logits = self.model(image=image, spectrum=spectrum, abundance=abundance)
+            need_features = (
+                self.contrastive_weight > 0.0
+                or self.cross_modal_contrastive_weight > 0.0
+            )
+            model_out = self.model(
+                image=image,
+                image_stats=image_stats,
+                spectrum=spectrum,
+                abundance=abundance,
+                spectral_prior=spectral_prior,
+                context=context,
+                return_features=need_features,
+            )
+            if need_features:
+                logits, features = model_out
+            else:
+                logits = model_out
+                features = {}
             loss = self.criterion(logits, labels)
+            if self.contrastive_weight > 0.0:
+                loss = loss + self.contrastive_weight * supervised_contrastive_loss(
+                    features["fused"], labels, self.contrastive_temperature
+                )
+            if self.cross_modal_contrastive_weight > 0.0:
+                if "image" not in features or "spectrum" not in features:
+                    raise ValueError(
+                        "cross-modal contrastive loss requires both image and spectrum features"
+                    )
+                multimodal_views = torch.stack(
+                    [features["image"], features["spectrum"]], dim=1
+                )
+                loss = loss + (
+                    self.cross_modal_contrastive_weight
+                    * supervised_contrastive_loss(
+                        multimodal_views, labels, self.contrastive_temperature
+                    )
+                )
             loss.backward()
             self.optimizer.step()
             total += loss.item() * labels.size(0)
             count += labels.size(0)
         return total / max(count, 1)
 
-    def fit(self, train_loader, val_loader) -> dict:
+    def fit(self, train_loader, val_loader, selection_metrics_fn=None) -> dict:
+        """Train and restore the best validation checkpoint.
+
+        ``selection_metrics_fn`` can map the deep validation metrics to the
+        metrics used for checkpoint selection. This keeps the trainer generic
+        while allowing the main script to select checkpoints with the same
+        calibrated probabilities used for final testing.
+        """
         epochs_no_improve = 0
         for epoch in range(1, self.epochs + 1):
             loss = self._train_one_epoch(train_loader)
@@ -110,10 +273,30 @@ class Trainer:
             val_metrics = evaluate(
                 self.model, val_loader, self.device, self.num_classes
             )
-            macro_f1 = val_metrics["macro_f1"]
-            improved = macro_f1 > self.best_macro_f1
+            selection_metrics = (
+                selection_metrics_fn(val_metrics)
+                if selection_metrics_fn is not None
+                else val_metrics
+            )
+            macro_f1 = selection_metrics["macro_f1"]
+            accuracy = selection_metrics.get("accuracy", -1.0)
+            auc = selection_metrics.get("auc", -1.0)
+            auc_f1_floor = self.cfg.train.get("checkpoint_auc_f1_floor", None)
+            if auc_f1_floor is not None:
+                enough_f1 = macro_f1 >= float(auc_f1_floor)
+                selection_key = (
+                    1 if enough_f1 else 0,
+                    auc if enough_f1 else macro_f1,
+                    macro_f1 if enough_f1 else accuracy,
+                    accuracy if enough_f1 else auc,
+                    -epoch,
+                )
+            else:
+                selection_key = (macro_f1, accuracy, auc, -epoch)
+            improved = self.best_key is None or selection_key > self.best_key
             if improved:
                 self.best_macro_f1 = macro_f1
+                self.best_key = selection_key
                 self.best_state = copy.deepcopy(self.model.state_dict())
                 self.best_epoch = epoch
                 epochs_no_improve = 0
@@ -126,7 +309,7 @@ class Trainer:
                     epoch,
                     loss,
                     macro_f1,
-                    val_metrics["accuracy"],
+                    selection_metrics["accuracy"],
                     "  *" if improved else "",
                 )
             if self.patience and epochs_no_improve >= self.patience:
@@ -139,9 +322,17 @@ class Trainer:
 
     def save_checkpoint(self, path, extra: dict | None = None) -> Path:
         out = ensure_parent(path)
+        state = {
+            key: value
+            for key, value in self.model.state_dict().items()
+            if not key.endswith(".total_ops")
+            and not key.endswith(".total_params")
+            and key not in ("total_ops", "total_params")
+        }
         payload = {
-            "model_state": self.model.state_dict(),
+            "model_state": state,
             "best_macro_f1": self.best_macro_f1,
+            "best_key": self.best_key,
             "best_epoch": self.best_epoch,
         }
         if extra:

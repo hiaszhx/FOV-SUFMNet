@@ -1,5 +1,5 @@
 #数据集
-data
-outputs
+/data/
+/outputs/
 
 *.pyc

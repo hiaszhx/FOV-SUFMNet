@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pandas as pd
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 
 from ..config import Config
 from ..data.dataset import PairedInfraredSpectralDataset
@@ -42,6 +42,7 @@ def build_dataset(
         df=df,
         spectrum=arrays.spectrum,
         abundance=arrays.abundance,
+        spectral_prior=arrays.spectral_prior,
         cfg=cfg,
         train=train,
         image_augmenter=image_augmenter,
@@ -58,12 +59,60 @@ def build_loader(
 ) -> DataLoader:
     g = torch.Generator()
     g.manual_seed(seed)
+    sampler = None
+    sampler_name = str(cfg.train.get("sampler", "none")).lower()
+    if shuffle and getattr(dataset, "train", False) and sampler_name not in ("none", ""):
+        sampler = _build_train_sampler(
+            dataset,
+            sampler_name,
+            g,
+            power=float(cfg.train.get("sampler_power", 1.0)),
+        )
+        shuffle = False
     return DataLoader(
         dataset,
         batch_size=int(cfg.train.batch_size),
         shuffle=shuffle,
+        sampler=sampler,
         num_workers=int(cfg.train.get("num_workers", 0)),
         worker_init_fn=seed_worker,
         generator=g,
         drop_last=False,
+    )
+
+
+def _build_train_sampler(
+    dataset,
+    sampler_name: str,
+    generator: torch.Generator,
+    power: float = 1.0,
+):
+    df = dataset.df
+    def text_column(name: str) -> pd.Series:
+        if name in df:
+            return df[name].astype(str)
+        return pd.Series("", index=df.index)
+
+    if sampler_name == "class_balanced":
+        keys = df["label_id"].astype(str)
+    elif sampler_name == "class_condition_balanced":
+        keys = (
+            df["label_id"].astype(str)
+            + "_d"
+            + text_column("distance")
+            + "_a"
+            + text_column("angle")
+        )
+    else:
+        raise ValueError(f"unknown train.sampler: {sampler_name}")
+    counts = keys.value_counts()
+    weights = keys.map(lambda key: (1.0 / float(counts[key])) ** power).to_numpy(
+        dtype="float64", copy=True
+    )
+    weights = torch.as_tensor(weights, dtype=torch.double)
+    return WeightedRandomSampler(
+        weights,
+        num_samples=len(weights),
+        replacement=True,
+        generator=generator,
     )

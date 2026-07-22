@@ -92,6 +92,7 @@ def train_eval_dl(
             cfg,
             num_bands=pipeline.spectrum_dim,
             abundance_dim=pipeline.abundance_dim,
+            spectral_prior_dim=pipeline.spectral_prior_dim,
             modality=modality,
             fusion=fusion,
         )

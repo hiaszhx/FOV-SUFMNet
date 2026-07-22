@@ -42,6 +42,9 @@ def main() -> None:
     seed = int(ckpt.get("seed", cfg.project.seed))
     num_bands = int(ckpt["num_bands"])
     abundance_dim = int(ckpt["abundance_dim"])
+    spectral_prior_dim = int(ckpt.get("spectral_prior_dim", 0))
+    context_dim = int(ckpt.get("context_dim", 0))
+    cfg.model.use_context = context_dim > 0
 
     cache_dir = Path(resolve_path(cfg.output.cache))
     pipeline = PreprocessPipeline.load(cache_dir / f"pipeline_seed{seed}.joblib")
@@ -49,7 +52,12 @@ def main() -> None:
         cache_dir / f"split_test_seed{seed}.csv", dtype={"angle": str, "distance": str}
     )
 
-    model = build_model(cfg, num_bands=num_bands, abundance_dim=abundance_dim)
+    model = build_model(
+        cfg,
+        num_bands=num_bands,
+        abundance_dim=abundance_dim,
+        spectral_prior_dim=spectral_prior_dim,
+    )
     model.load_state_dict(ckpt["model_state"])
 
     generate_visualizations(cfg, model, pipeline, test_df, device, seed)

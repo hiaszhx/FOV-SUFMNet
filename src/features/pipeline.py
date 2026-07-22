@@ -4,7 +4,9 @@ Responsibilities:
   * derive a reference wavenumber axis from the first train sample;
   * load + align + smooth + normalize every spectrum (SNV and min-max views);
   * fit band selection (chi2 / MI / PCA / none) on train;
-  * fit NMF unmixing on train (non-negative, band-selected) -> abundances.
+  * fit NMF unmixing on train (non-negative, band-selected) -> abundances;
+  * fit an optional train-only spectral prior, optionally conditioned on
+    acquisition metadata.
 
 The fitted state is serializable so eval/visualization reuse the exact same
 transforms (no data leakage).
@@ -17,6 +19,8 @@ from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.ensemble import ExtraTreesClassifier
+from sklearn.model_selection import StratifiedKFold
 
 from ..config import Config
 from ..data.preprocess_spectrum import minmax, smooth_savgol, snv
@@ -39,6 +43,7 @@ class SplitArrays:
 
     spectrum: np.ndarray  # [N, K] network input (selected SNV or PCA proj)
     abundance: np.ndarray  # [N, n_components]
+    spectral_prior: np.ndarray  # [N, num_classes] train-only spectral prior probabilities
     sample_id: list[str] = field(default_factory=list)
 
 
@@ -63,12 +68,29 @@ class PreprocessPipeline:
         self.n_components = int(cfg.unmixing.n_components)
         self.um_max_iter = int(cfg.unmixing.get("max_iter", 500))
 
+        prior_cfg = cfg.get("spectral_prior", {})
+        model_cfg = cfg.get("model", {})
+        self.prior_enabled = bool(prior_cfg.get("enabled", False)) and bool(
+            model_cfg.get("use_spectral_prior", False)
+        )
+        self.prior_method = str(prior_cfg.get("method", "extra_trees")).lower()
+        self.prior_n_estimators = int(prior_cfg.get("n_estimators", 800))
+        self.prior_n_jobs = int(prior_cfg.get("n_jobs", 1))
+        self.prior_max_features = prior_cfg.get("max_features", "sqrt")
+        self.prior_cv_folds = int(prior_cfg.get("cv_folds", 5))
+        self.prior_use_abundance = bool(prior_cfg.get("use_abundance", True))
+        self.prior_use_context = bool(prior_cfg.get("use_context", False))
+        self.max_pair_delta_ms = float(cfg.data.get("max_pair_time_delta_ms", 100.0))
+        self.num_classes = int(cfg.data.num_classes)
+
         self.seed = int(cfg.project.seed)
 
         self.reference_axis_: np.ndarray | None = None
         self.selected_wavenumbers_: np.ndarray | None = None
         self.band_selector_: BandSelector | None = None
         self.unmixer_: SpectralUnmixer | None = None
+        self.spectral_prior_: ExtraTreesClassifier | None = None
+        self.spectral_prior_oof_: dict[str, np.ndarray] = {}
         self.n_interpolated_ = 0
 
     # ----- spectrum loading -------------------------------------------------
@@ -133,6 +155,7 @@ class PreprocessPipeline:
             self.selected_wavenumbers_ = None
 
         # NMF unmixing on (band-selected when index-based) non-negative spectra.
+        train_abundance = np.zeros((len(train_df), self.n_components), dtype=np.float64)
         if self.um_enabled:
             if self.band_selector_.is_index_based:
                 nmf_input = self.band_selector_.transform(full_minmax)
@@ -143,13 +166,20 @@ class PreprocessPipeline:
                 max_iter=self.um_max_iter,
                 seed=self.seed,
             ).fit(nmf_input)
+            train_abundance = self.unmixer_.transform(nmf_input)
+
+        train_spectrum = self.band_selector_.transform(full_snv)
+        if self.prior_enabled:
+            prior_x = self._prior_features(train_spectrum, train_abundance, train_df)
+            self._fit_spectral_prior(prior_x, y, train_df["sample_id"].astype(str).tolist())
 
         logger.info(
-            "Pipeline fitted: band_method=%s, K=%d, nmf=%s(n=%d), interpolated=%d",
+            "Pipeline fitted: band_method=%s, K=%d, nmf=%s(n=%d), prior=%s, interpolated=%d",
             method,
             self.band_selector_.output_dim,
             self.um_enabled,
             self.n_components,
+            self.prior_enabled,
             self.n_interpolated_,
         )
         return self
@@ -170,11 +200,131 @@ class PreprocessPipeline:
         else:
             abundance = np.zeros((len(df), self.n_components), dtype=np.float64)
 
+        spectral_prior = self._transform_spectral_prior(spectrum, abundance, ids, df)
+
         return SplitArrays(
             spectrum=spectrum.astype(np.float32),
             abundance=abundance.astype(np.float32),
+            spectral_prior=spectral_prior.astype(np.float32),
             sample_id=ids,
         )
+
+    def _prior_features(
+        self,
+        spectrum: np.ndarray,
+        abundance: np.ndarray,
+        df: pd.DataFrame | None = None,
+    ) -> np.ndarray:
+        blocks = [spectrum]
+        if self.prior_use_abundance and abundance.size:
+            blocks.append(abundance)
+        if self.prior_use_context:
+            if df is None:
+                raise ValueError("spectral_prior.use_context requires metadata rows")
+            blocks.append(self._prior_context_features(df))
+        return np.concatenate(blocks, axis=1) if len(blocks) > 1 else spectrum
+
+    def _prior_context_features(self, df: pd.DataFrame) -> np.ndarray:
+        def numeric_column(name: str) -> pd.Series:
+            if name in df:
+                raw = df[name]
+            else:
+                raw = pd.Series(0.0, index=df.index)
+            return pd.to_numeric(raw, errors="coerce").fillna(0.0)
+
+        distance = numeric_column("distance")
+        angle = numeric_column("angle")
+        pair_delta = numeric_column("pair_delta_ms")
+        angle_rad = np.deg2rad(angle.to_numpy(dtype=np.float64))
+        is_nearest = (
+            df.get("pair_mode", pd.Series(["exact"] * len(df), index=df.index))
+            .astype(str)
+            .eq("nearest_timestamp")
+            .to_numpy(dtype=np.float64)
+        )
+        return np.column_stack(
+            [
+                distance.to_numpy(dtype=np.float64) / 1000.0,
+                np.sin(angle_rad),
+                np.cos(angle_rad),
+                pair_delta.to_numpy(dtype=np.float64) / max(self.max_pair_delta_ms, 1.0),
+                is_nearest,
+            ]
+        )
+
+    def _make_prior_model(self, seed: int) -> ExtraTreesClassifier:
+        if self.prior_method != "extra_trees":
+            raise ValueError(f"unknown spectral_prior method: {self.prior_method}")
+        return ExtraTreesClassifier(
+            n_estimators=self.prior_n_estimators,
+            max_features=self.prior_max_features,
+            n_jobs=self.prior_n_jobs,
+            class_weight="balanced",
+            random_state=seed,
+        )
+
+    def _fit_spectral_prior(self, x: np.ndarray, y: np.ndarray, sample_ids: list[str]) -> None:
+        counts = np.bincount(y, minlength=self.num_classes)
+        min_count = int(counts[counts > 0].min()) if counts.any() else 0
+        n_splits = min(self.prior_cv_folds, min_count)
+        oof = np.zeros((len(y), self.num_classes), dtype=np.float64)
+
+        if n_splits >= 2:
+            skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=self.seed)
+            for fold, (tr_idx, va_idx) in enumerate(skf.split(x, y)):
+                fold_model = self._make_prior_model(self.seed + fold + 1)
+                fold_model.fit(x[tr_idx], y[tr_idx])
+                oof[va_idx] = self._aligned_prior_proba(fold_model, x[va_idx])
+        else:
+            logger.warning("Not enough samples for spectral prior OOF; using fitted probabilities.")
+
+        self.spectral_prior_ = self._make_prior_model(self.seed)
+        self.spectral_prior_.fit(x, y)
+        if n_splits < 2:
+            oof = self._aligned_prior_proba(self.spectral_prior_, x)
+
+        self.spectral_prior_oof_ = {
+            sid: oof[i].astype(np.float32) for i, sid in enumerate(sample_ids)
+        }
+        logger.info(
+            "Spectral prior fitted: %s, trees=%d, oof_folds=%d",
+            self.prior_method,
+            self.prior_n_estimators,
+            max(n_splits, 0),
+        )
+
+    def _aligned_prior_proba(self, model: ExtraTreesClassifier, x: np.ndarray) -> np.ndarray:
+        proba = np.zeros((x.shape[0], self.num_classes), dtype=np.float64)
+        raw = model.predict_proba(x)
+        for raw_col, cls in enumerate(model.classes_):
+            proba[:, int(cls)] = raw[:, raw_col]
+        return proba
+
+    def _transform_spectral_prior(
+        self,
+        spectrum: np.ndarray,
+        abundance: np.ndarray,
+        sample_ids: list[str],
+        df: pd.DataFrame,
+    ) -> np.ndarray:
+        if not self.prior_enabled:
+            return np.zeros((len(sample_ids), 0), dtype=np.float64)
+        assert self.spectral_prior_ is not None, "spectral prior not fitted"
+
+        out = np.zeros((len(sample_ids), self.num_classes), dtype=np.float64)
+        missing = []
+        for i, sid in enumerate(sample_ids):
+            prior = self.spectral_prior_oof_.get(str(sid))
+            if prior is None:
+                missing.append(i)
+            else:
+                out[i] = prior
+        if missing:
+            x = self._prior_features(
+                spectrum[missing], abundance[missing], df.iloc[missing]
+            )
+            out[np.asarray(missing)] = self._aligned_prior_proba(self.spectral_prior_, x)
+        return out
 
     # ----- introspection ----------------------------------------------------
     @property
@@ -185,6 +335,10 @@ class PreprocessPipeline:
     @property
     def abundance_dim(self) -> int:
         return self.n_components if self.um_enabled else 0
+
+    @property
+    def spectral_prior_dim(self) -> int:
+        return self.num_classes if self.prior_enabled else 0
 
     # ----- persistence ------------------------------------------------------
     def save(self, path: str | Path) -> Path:

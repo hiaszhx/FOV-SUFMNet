@@ -12,6 +12,103 @@ import torch
 import torch.nn as nn
 
 
+class MixStyle(nn.Module):
+    """Training-only feature-statistics mixing for domain generalization.
+
+    The operation changes channel-wise style statistics while preserving each
+    sample's normalized spatial content. It is an identity in evaluation mode,
+    so deployed predictions remain strictly sample independent.
+    """
+
+    def __init__(self, p: float = 0.5, alpha: float = 0.1):
+        super().__init__()
+        self.p = float(p)
+        self.alpha = float(alpha)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not self.training or x.shape[0] < 2:
+            return x
+        if torch.rand((), device=x.device) > self.p:
+            return x
+        mu = x.mean(dim=(2, 3), keepdim=True)
+        var = x.var(dim=(2, 3), keepdim=True, unbiased=False)
+        sigma = (var + 1e-6).sqrt()
+        normalized = (x - mu) / sigma
+        beta = torch.distributions.Beta(self.alpha, self.alpha)
+        lam = beta.sample((x.shape[0], 1, 1, 1)).to(x.device, x.dtype)
+        permutation = torch.randperm(x.shape[0], device=x.device)
+        mixed_mu = lam * mu + (1.0 - lam) * mu[permutation]
+        mixed_sigma = lam * sigma + (1.0 - lam) * sigma[permutation]
+        return normalized * mixed_sigma + mixed_mu
+
+
+class TorchvisionResNet18Encoder(nn.Module):
+    """ImageNet-initialized ResNet-18 adapted to grayscale infrared ROIs.
+
+    The RGB stem weights are averaged for a one-channel input (or repeated and
+    variance-corrected for multi-scale channels).  The local weight path keeps
+    experiments reproducible and avoids any network access during training.
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 1,
+        feature_dim: int = 256,
+        pretrained_path: str | None = None,
+        freeze_stem: bool = False,
+    ):
+        super().__init__()
+        from torchvision.models import resnet18
+
+        backbone = resnet18(weights=None)
+        if pretrained_path:
+            state = torch.load(pretrained_path, map_location="cpu", weights_only=True)
+            backbone.load_state_dict(state)
+
+        old_conv = backbone.conv1
+        new_conv = nn.Conv2d(
+            in_channels,
+            old_conv.out_channels,
+            kernel_size=old_conv.kernel_size,
+            stride=old_conv.stride,
+            padding=old_conv.padding,
+            bias=False,
+        )
+        with torch.no_grad():
+            rgb_mean = old_conv.weight.mean(dim=1, keepdim=True)
+            if in_channels == 1:
+                new_conv.weight.copy_(rgb_mean)
+            else:
+                new_conv.weight.copy_(rgb_mean.repeat(1, in_channels, 1, 1) / in_channels)
+
+        self.stem = nn.Sequential(new_conv, backbone.bn1, backbone.relu, backbone.maxpool)
+        self.stage1 = backbone.layer1
+        self.stage2 = backbone.layer2
+        self.stage3 = backbone.layer3
+        self.stage4 = backbone.layer4
+        self.gap = backbone.avgpool
+        self.head = nn.Linear(backbone.fc.in_features, feature_dim)
+        self.feature_dim = feature_dim
+
+        if freeze_stem:
+            for module in (self.stem, self.stage1):
+                for parameter in module.parameters():
+                    parameter.requires_grad = False
+
+    @property
+    def last_conv(self) -> nn.Module:
+        return self.stage4[-1].conv2
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.stem(x)
+        x = self.stage1(x)
+        x = self.stage2(x)
+        x = self.stage3(x)
+        x = self.stage4(x)
+        x = self.gap(x).flatten(1)
+        return self.head(x)
+
+
 class SEBlock(nn.Module):
     def __init__(self, channels: int, reduction: int = 8):
         super().__init__()
@@ -85,6 +182,9 @@ class LightweightResNetEncoder(nn.Module):
         in_channels: int = 1,
         feature_dim: int = 256,
         attention: str = "cbam",
+        mixstyle_enabled: bool = False,
+        mixstyle_p: float = 0.5,
+        mixstyle_alpha: float = 0.1,
     ):
         super().__init__()
         self.stem = nn.Sequential(
@@ -95,6 +195,16 @@ class LightweightResNetEncoder(nn.Module):
         self.stage1 = ResBlock(32, 32, stride=1)
         self.stage2 = ResBlock(32, 64, stride=2)
         self.stage3 = ResBlock(64, 128, stride=2)
+        self.mixstyle1 = (
+            MixStyle(mixstyle_p, mixstyle_alpha)
+            if mixstyle_enabled
+            else nn.Identity()
+        )
+        self.mixstyle2 = (
+            MixStyle(mixstyle_p, mixstyle_alpha)
+            if mixstyle_enabled
+            else nn.Identity()
+        )
 
         if attention == "cbam":
             self.attn = CBAM(128)
@@ -115,7 +225,9 @@ class LightweightResNetEncoder(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.stem(x)
         x = self.stage1(x)
+        x = self.mixstyle1(x)
         x = self.stage2(x)
+        x = self.mixstyle2(x)
         x = self.stage3(x)
         x = self.attn(x)
         x = self.gap(x).flatten(1)

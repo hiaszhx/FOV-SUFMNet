@@ -50,6 +50,49 @@ python scripts/eval_main.py --config configs/default.yaml \
     --checkpoint outputs/checkpoints/best_macro_f1.pth
 ```
 
+Deployable paper main-result workflow (all commands use the required venv):
+
+```powershell
+E:\VScode_Python\.venv\Scripts\python.exe scripts\train_main.py `
+  --config configs\default.yaml --num-seeds 3 --artifact-tag scf_standard `
+  --save-checkpoints --no-visualize
+E:\VScode_Python\.venv\Scripts\python.exe scripts\train_main.py `
+  --config configs\default.yaml --num-seeds 3 --mixstyle `
+  --artifact-tag scf_mixstyle --save-checkpoints --no-visualize
+E:\VScode_Python\.venv\Scripts\python.exe scripts\train_main.py `
+  --config configs\default.yaml --num-seeds 3 --ensemble-folds 5 `
+  --save-checkpoints --no-visualize
+E:\VScode_Python\.venv\Scripts\python.exe scripts\evaluate_samplewise_ensemble.py `
+  --config configs\default.yaml --seeds 42 43 44
+E:\VScode_Python\.venv\Scripts\python.exe scripts\compose_style_crossfit_results.py `
+  --config configs\default.yaml --seeds 42 43 44
+E:\VScode_Python\.venv\Scripts\python.exe scripts\eval_style_crossfit_main.py `
+  --config configs\default.yaml --seeds 42 43 44
+```
+
+The paper main result must be strictly sample-independent: the same sample must
+receive the same probability and class when evaluated alone, in a small batch,
+or in the full test set. Class-ratio constraints, target-batch entropy model
+selection, batch quantiles, and transductive calibration are forbidden.
+
+The valid paper candidate is **Style-CrossFit FOV-SUFMNet**: one standard model,
+one training-only MixStyle model, and five cross-fit experts. Their probabilities
+are fused using the same fixed one-third weights for every sample. Checkpoint-level
+evaluation gives **95.04% +/- 1.23% Accuracy**, **95.01% +/- 1.25% Macro-F1**, and
+**99.40% +/- 0.64% AUC** over seeds 42/43/44. It uses seven models and 10,461,899
+total parameters, so the paper must disclose this cost and retain the single-model
+94.33% +/- 4.43% result as the efficiency baseline.
+
+The earlier SPCEC result is retained only as invalidated experiment history. It
+cannot be used as the paper main result because it changes predictions according
+to target-batch composition.
+
+File names, directories, timestamps, scene/sample identifiers, collection order,
+and derived fields are audit-only and never enter prediction. Distance/angle
+metadata are also excluded by default; they may only be studied when reliably
+available at deployment and audited not to proxy the class, with a no-metadata
+ablation reported.
+
 > Visualizations run during training on the in-memory model (see
 > `visualization.run_during_train`), independent of checkpoint saving.
 > Checkpoint saving is controlled by `output.save_checkpoints` (default `false`);
@@ -62,7 +105,8 @@ Outputs are written under `outputs/`:
 outputs/metadata.csv
 outputs/checkpoints/{best_macro_f1.pth,last.pth}
 outputs/cache/{pipeline_seed*.joblib, split_*_seed*.csv}
-outputs/tables/{main_results.csv, eval_main.csv}
+outputs/tables/{main_results.csv, main_results_single.csv,
+                style_crossfit_checkpoint_results.csv}
 outputs/figures/confusion_matrix/main_confusion_matrix.png
 ```
 
@@ -83,6 +127,10 @@ Loss is `CrossEntropyLoss` (supports `num_classes >= 2`, never hardcoded to bina
 
 Data is split first; scaler / chi2 / MI / PCA / NMF are fit on the **training
 split only** and then applied to val/test (`src/features/pipeline.py`).
+
+Inference must not use target-batch statistics or target class proportions.
+Calibration and thresholds must be fixed using train/validation data and then
+applied independently to each sample.
 
 ## Project structure
 
@@ -143,6 +191,8 @@ column is reported per deep baseline in `baselines.csv`.
   (MLP, 1D-CNN, Spectral Transformer, ResNet, ResNet18) + fusion variants.
 - Ablations: ROI size, band method/K, unmixing, fusion, modality, augmentation.
 - Cross-validation: 5-fold stratified (`run_cv.py`).
+- Batch-invariance verification for single-sample deployment
+  (`scripts/check_batch_invariance.py`).
 - Efficiency: params / FLOPs (thop) / inference latency.
 - Interpretability: feature-map hooks, Grad-CAM/Grad-CAM++, band importance,
   learned band-attention weights, NMF endmember/abundance plots.

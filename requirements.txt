@@ -16,3 +16,7 @@ opencv-python>=4.8
 # Deep learning (CUDA build cu121 verified in the target env)
 torch>=2.1
 torchvision>=0.16
+
+# ONNX export and CPU deployment validation
+onnx>=1.17,<2
+onnxruntime>=1.18,<2

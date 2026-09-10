@@ -1,5 +1,5 @@
 #数据集
 /data/
 /outputs/
-
+/deploy_onnx_cpu/
 *.pyc

@@ -1,4 +1,4 @@
-"""Spectral interpretability: band importance, NMF endmembers/abundance, curves."""
+"""Spectral interpretability: band importance, NMF bases/abundance, curves."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -81,14 +81,20 @@ def save_endmembers(
     out_png: str | Path,
     dpi: int = 300,
 ) -> None:
-    """Plot NMF endmember spectra. ``endmembers`` shape ``[n_components, B]``."""
+    """Plot data-driven NMF spectral bases.
+
+    The stored matrix is historically named ``endmembers`` for API
+    compatibility, but the visualization deliberately avoids implying that
+    these statistical components are physically calibrated pure endmembers.
+    ``endmembers`` has shape ``[n_components, B]``.
+    """
     fig, ax = plt.subplots(figsize=(8, 3))
     x = axis if axis is not None and len(axis) == endmembers.shape[1] else np.arange(endmembers.shape[1])
     for i, e in enumerate(endmembers):
-        ax.plot(x, e, lw=0.8, label=f"endmember {i+1}")
+        ax.plot(x, e, lw=0.8, label=f"basis {i+1}")
     ax.set_xlabel("Wavenumber (cm$^{-1}$)")
     ax.set_ylabel("Intensity")
-    ax.set_title("NMF endmembers")
+    ax.set_title("Data-driven nonnegative spectral bases")
     ax.legend(fontsize=8)
     fig.tight_layout()
     Path(out_png).parent.mkdir(parents=True, exist_ok=True)

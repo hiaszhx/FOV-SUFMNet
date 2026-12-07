@@ -2,4 +2,10 @@
 /data/
 /outputs/
 /deploy_onnx_cpu/
+/paper
 *.pyc
+/.agents
+/毕业论文
+/.cursor
+*.zip
+*.pptx

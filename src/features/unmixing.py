@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import numpy as np
 from sklearn.decomposition import NMF
+from scipy.optimize import nnls
 
 
 class SpectralUnmixer:
@@ -37,7 +38,14 @@ class SpectralUnmixer:
         """Return abundances ``[N, n_components]`` for given spectra."""
         assert self.nmf_ is not None, "SpectralUnmixer not fitted"
         x = np.clip(x_nonneg.astype(np.float64), 0.0, None)
-        return self.nmf_.transform(x)
+        # Fixed-basis coefficients must not depend on companion samples or the
+        # stopping criterion of a joint batch optimization. Solve each convex
+        # non-negative least-squares problem independently (no refitting E).
+        basis = np.asarray(self.nmf_.components_, dtype=np.float64).T
+        if len(x) == 0:
+            return np.empty((0, self.n_components), dtype=np.float64)
+        return np.stack([nnls(basis, row, maxiter=max(30, 10 * self.n_components))[0]
+                         for row in x])
 
     def reconstruct(self, abundance: np.ndarray) -> np.ndarray:
         """Reconstruct spectra ``X_hat = A @ E``."""

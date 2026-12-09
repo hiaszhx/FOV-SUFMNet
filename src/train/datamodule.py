@@ -37,12 +37,14 @@ def build_dataset(
     spectrum_augmenter=None,
     roi_size: int | None = None,
 ) -> PairedInfraredSpectralDataset:
-    arrays = pipeline.transform(df)
+    arrays = pipeline.transform(df, training=train,
+                                physical_cues=cfg.get("model", {}).get("fusion") == "physics_gated_cross_attention")
     return PairedInfraredSpectralDataset(
         df=df,
         spectrum=arrays.spectrum,
         abundance=arrays.abundance,
         spectral_prior=arrays.spectral_prior,
+        spectral_phys_cues=arrays.spectral_phys_cues,
         cfg=cfg,
         train=train,
         image_augmenter=image_augmenter,

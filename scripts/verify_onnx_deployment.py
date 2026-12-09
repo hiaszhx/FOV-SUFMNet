@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import sys
 import time
@@ -14,7 +15,6 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.deploy_inference import FOVSUFMNetONNXPredictor  # noqa: E402
 from scripts.export_onnx_deployment import DeploymentModel  # noqa: E402
 from src.config import deep_update, load_config  # noqa: E402
 from src.features.pipeline import PreprocessPipeline  # noqa: E402
@@ -65,7 +65,10 @@ def main() -> None:
     reference_model = DeploymentModel(
         model.eval(), float(checkpoint["prior_alpha"])
     ).eval()
-    predictor = FOVSUFMNetONNXPredictor(bundle)
+    module_spec = importlib.util.spec_from_file_location("exported_inference", bundle / "runtime" / "inference.py")
+    runtime = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(runtime)
+    predictor = runtime.FOVSUFMNetONNXPredictor(bundle)
 
     split = pd.read_csv(
         Path(resolve_path(cfg.output.cache)) / f"split_test_seed{seed}.csv"
@@ -94,15 +97,15 @@ def main() -> None:
             "abundance": sample["abundance"].unsqueeze(0).numpy(),
             "spectral_prior": sample["spectral_prior"].unsqueeze(0).numpy(),
         }
-        actual_spectrum, actual_abundance, actual_prior = predictor._preprocess_spectrum(
+        spectral_inputs = predictor._preprocess_spectrum(
             resolve_path(row["spectrum_path"])
         )
-        actual = {
-            "image": predictor._preprocess_image(resolve_path(row["image_path"])),
-            "spectrum": actual_spectrum,
-            "abundance": actual_abundance,
-            "spectral_prior": actual_prior,
-        }
+        names = ["spectrum", "abundance", "spectral_prior", "spectral_phys_cues"]
+        actual = {"image": predictor._preprocess_image(resolve_path(row["image_path"])),
+                  **dict(zip(names, spectral_inputs))}
+        if "spectral_phys_cues" in actual:
+            expected["spectral_phys_cues"] = sample["spectral_phys_cues"].unsqueeze(0).numpy()
+            maximum.setdefault("spectral_phys_cues", 0.0)
         input_errors = {}
         for name in expected:
             error = float(np.max(np.abs(expected[name] - actual[name])))
@@ -112,8 +115,8 @@ def main() -> None:
         with torch.no_grad():
             reference_probability = reference_model(
                 *[
-                    torch.from_numpy(actual[name])
-                    for name in ["image", "spectrum", "abundance", "spectral_prior"]
+                    torch.from_numpy(expected[name])
+                    for name in actual
                 ]
             ).numpy()
         ort_probability = predictor.session.run(["probabilities"], actual)[0]
@@ -122,6 +125,8 @@ def main() -> None:
         )
         maximum["probability"] = max(maximum["probability"], probability_error)
         prediction = int(ort_probability[0].argmax())
+        if prediction != reference_probability[0].argmax():
+            raise AssertionError("raw PyTorch and ONNX predicted different labels")
         correct += int(prediction == int(row["label_id"]))
         records.append(
             {
@@ -133,13 +138,21 @@ def main() -> None:
         )
         deployment_inputs.append(actual)
 
-    alone = predictor.session.run(["probabilities"], deployment_inputs[0])[0][0]
-    batch_feed = {
-        name: np.concatenate([item[name] for item in deployment_inputs], axis=0)
-        for name in deployment_inputs[0]
-    }
-    batched = predictor.session.run(["probabilities"], batch_feed)[0][0]
-    batch_error = float(np.max(np.abs(alone - batched)))
+    singleton = np.stack([predictor.session.run(["probabilities"], feed)[0][0]
+                          for feed in deployment_inputs])
+    count = len(singleton)
+    sizes = sorted({1, min(2, count), min(16, count), count})
+    orders = (np.arange(count), np.arange(count)[::-1], np.random.default_rng(42).permutation(count))
+    batch_error = 0.0
+    for order in orders:
+        for size in sizes:
+            for start in range(0, count, size):
+                idx = order[start:start + size]
+                feed = {name: np.concatenate([deployment_inputs[i][name] for i in idx])
+                        for name in deployment_inputs[0]}
+                actual_probs = predictor.session.run(["probabilities"], feed)[0]
+                batch_error = max(batch_error, float(np.abs(actual_probs - singleton[idx]).max()))
+                np.testing.assert_array_equal(actual_probs.argmax(1), singleton[idx].argmax(1))
 
     feed = deployment_inputs[0]
     for _ in range(5):
@@ -150,7 +163,7 @@ def main() -> None:
         predictor.session.run(["probabilities"], feed)
         timings.append((time.perf_counter() - started) * 1000.0)
 
-    if maximum["image"] > 1e-6 or maximum["spectrum"] > 1e-5:
+    if maximum["image"] > 1e-6 or any(maximum[k] > 1e-5 for k in actual if k != "image"):
         raise RuntimeError(
             f"standalone preprocessing does not match training: {maximum}"
         )
@@ -171,6 +184,8 @@ def main() -> None:
             },
             "real_sample_pytorch_onnx_max_abs_error": maximum["probability"],
             "single_vs_batch_max_abs_error": batch_error,
+            "batch_sizes_checked": sizes,
+            "batch_orders_checked": len(orders),
             "samplewise_invariance": "passed",
             "checked_sample_predictions_correct": f"{correct}/{len(records)}",
             "onnx_cpu_latency_ms": {

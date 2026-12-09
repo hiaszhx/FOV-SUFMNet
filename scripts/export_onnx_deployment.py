@@ -23,6 +23,7 @@ from src.config import deep_update, load_config  # noqa: E402
 from src.features.pipeline import PreprocessPipeline  # noqa: E402
 from src.models.build import build_model  # noqa: E402
 from src.train.datamodule import build_dataset  # noqa: E402
+from src.train.inference import calibrated_probability
 from src.utils.paths import ensure_dir, resolve_path  # noqa: E402
 
 
@@ -34,7 +35,7 @@ class DeploymentModel(nn.Module):
         self.model = model
         self.prior_alpha = float(prior_alpha)
 
-    def forward(self, image, spectrum, abundance, spectral_prior):
+    def forward(self, image, spectrum, abundance, spectral_prior, spectral_phys_cues=None):
         logits = self.model(
             image=image,
             image_stats=None,
@@ -42,12 +43,10 @@ class DeploymentModel(nn.Module):
             abundance=abundance,
             spectral_prior=spectral_prior,
             context=None,
+            spectral_phys_cues=spectral_phys_cues,
         )
         deep_probability = torch.softmax(logits, dim=1)
-        prior = torch.clamp(spectral_prior, min=1e-6)
-        prior = prior / prior.sum(dim=1, keepdim=True)
-        probability = self.prior_alpha * deep_probability + (1.0 - self.prior_alpha) * prior
-        return probability / probability.sum(dim=1, keepdim=True)
+        return calibrated_probability(deep_probability, spectral_prior, self.prior_alpha)
 
 
 def _checkpoint_key(checkpoint: Path):
@@ -88,7 +87,8 @@ def _portable_artifact(cfg, pipeline: PreprocessPipeline):
     if prior is not None:
         prior.n_jobs = 1
     return {
-        "format_version": 1,
+        "format_version": 2,
+        "physical_gate": cfg.model.fusion == "physics_gated_cross_attention",
         "classes": list(cfg.data.classes),
         "image": {
             "roi_size": int(cfg.image.roi_size),
@@ -123,7 +123,7 @@ def _hash(path: Path):
 
 
 def _copy_demo_samples(cfg, seed: int, output: Path, count: int = 3) -> list[dict]:
-    """Package high-confidence correct test pairs without exposing source IDs."""
+    """Package class-balanced examples in manifest order, regardless of prediction."""
     table = (
         Path(resolve_path(cfg.output.tables))
         / f"main_predictions_seed{seed}.csv"
@@ -131,20 +131,15 @@ def _copy_demo_samples(cfg, seed: int, output: Path, count: int = 3) -> list[dic
     if not table.exists():
         raise FileNotFoundError(f"prediction table required for demo samples: {table}")
     frame = pd.read_csv(table)
-    correct = frame[frame["correct"].astype(str).str.lower().eq("true")].copy()
     classes = list(cfg.data.classes)
     selected = []
     for index in range(count):
         class_id = index % len(classes)
         rank = index // len(classes)
-        class_name = classes[class_id]
-        score_column = f"prob_{class_name}"
-        candidates = correct[correct["label_id"].eq(class_id)].sort_values(
-            score_column, ascending=False
-        )
+        candidates = frame[frame["label_id"].eq(class_id)]
         if len(candidates) <= rank:
             raise RuntimeError(
-                f"not enough correct class-{class_id} samples for deployment demo"
+                f"not enough class-{class_id} examples for deployment demo"
             )
         selected.append(candidates.iloc[rank])
 
@@ -162,7 +157,8 @@ def _copy_demo_samples(cfg, seed: int, output: Path, count: int = 3) -> list[dic
                 "expected_class": class_name,
                 "expected_index": int(row["label_id"]),
                 "selection_confidence": float(row[f"prob_{class_name}"]),
-                "selection_rule": "correct test prediction with high true-class probability",
+                "predicted_index": int(row["y_pred"]),
+                "selection_rule": "first examples per class in the frozen split",
             }
         )
     return records
@@ -309,6 +305,10 @@ python runtime/inference.py --image samples/sample_01/image.png --spectrum sampl
 
 
 def _write_guide(output: Path, info: dict):
+    demo_lines = "\n".join(
+        f"- `{row['directory']}` 的类别为 {row['expected_class']}，记录的该类概率为 {row['selection_confidence']:.4f}。"
+        for row in info["demo_samples"]
+    )
     guide = f"""# FOV-SUFMNet ONNX CPU 详细部署说明
 
 ## 1. 部署目标
@@ -377,9 +377,7 @@ deploy_onnx_cpu/
 
 ### `samples/` 演示输入
 
-- `samples/sample_01/image.png` 与 `samples/sample_01/spectrum.csv`：一组正确识别的鸽子原始数据，最终模型正确类别概率约为 0.9854；Demo 默认使用这一组。
-- `samples/sample_02/image.png` 与 `samples/sample_02/spectrum.csv`：一组正确识别的无人机原始数据，最终模型正确类别概率约为 0.9994。
-- `samples/sample_03/image.png` 与 `samples/sample_03/spectrum.csv`：另一组正确识别的鸽子原始数据，最终模型正确类别概率约为 0.9785。
+{demo_lines}
 
 三个目录均使用中性名称和统一文件名。类别信息只用于说明样本，不会从路径或文件名进入预测。
 
@@ -604,13 +602,17 @@ def main():
     abundance = torch.rand(batch, int(checkpoint["abundance_dim"]))
     prior = torch.softmax(torch.randn(batch, int(checkpoint["spectral_prior_dim"])), dim=1)
     inputs = (image, spectrum, abundance, prior)
+    input_names = ["image", "spectrum", "abundance", "spectral_prior"]
+    if cfg.model.fusion == "physics_gated_cross_attention":
+        inputs += (torch.rand(batch, 2),)
+        input_names.append("spectral_phys_cues")
     torch.onnx.export(
         deploy_model,
         inputs,
         model_path,
-        input_names=["image", "spectrum", "abundance", "spectral_prior"],
+        input_names=input_names,
         output_names=["probabilities"],
-        dynamic_axes={name: {0: "batch"} for name in ["image", "spectrum", "abundance", "spectral_prior", "probabilities"]},
+        dynamic_axes={name: {0: "batch"} for name in input_names + ["probabilities"]},
         opset_version=int(args.opset),
         do_constant_folding=True,
     )
@@ -667,7 +669,7 @@ def main():
 
     session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
     feed = {name: value.detach().cpu().numpy() for name, value in zip(
-        ["image", "spectrum", "abundance", "spectral_prior"], inputs
+        input_names, inputs
     )}
     with torch.no_grad():
         torch_probability = deploy_model(*inputs).numpy()
@@ -686,7 +688,7 @@ def main():
         for key, _, payload in scored
     ]
     info = {
-        "bundle_format_version": 1,
+        "bundle_format_version": 2,
         "model": "FOV-SUFMNet standard single model",
         "selected_seed": seed,
         "candidate_seeds": list(args.seeds),
@@ -711,6 +713,8 @@ def main():
         "selected_test_metrics": selected_test_metrics,
     }
     info["demo_samples"] = _copy_demo_samples(cfg, seed, output, count=3)
+    if "spectral_phys_cues" in input_names:
+        info["input_shapes"]["spectral_phys_cues"] = ["batch", 2]
     (model_dir / "model_info.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
     report = {
         "onnx_checker": "passed",

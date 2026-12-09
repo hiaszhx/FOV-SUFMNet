@@ -15,6 +15,7 @@ import onnxruntime as ort
 import pandas as pd
 from PIL import Image
 from scipy.signal import savgol_filter
+from scipy.optimize import nnls
 
 
 def _pick_column(columns, candidates):
@@ -121,7 +122,8 @@ class FOVSUFMNetONNXPredictor:
         reference = np.asarray(self.artifact["reference_axis"], dtype=np.float64)
         tolerance = float(cfg["axis_tolerance"])
         if len(axis) != len(reference) or not np.allclose(axis, reference, atol=tolerance):
-            if axis[0] > reference[0] or axis[-1] < reference[-1]:
+            margin = tolerance if self.artifact.get("format_version", 1) >= 2 else 0.0
+            if axis[0] > reference[0] + margin or axis[-1] < reference[-1] - margin:
                 raise ValueError(
                     f"{path}: spectrum does not cover the trained reference range "
                     f"[{reference[0]:.4f}, {reference[-1]:.4f}] cm^-1"
@@ -156,6 +158,10 @@ class FOVSUFMNetONNXPredictor:
         nmf = self.artifact.get("nmf")
         if nmf is None:
             abundance = np.zeros((1, 0), dtype=np.float32)
+        elif self.artifact.get("format_version", 1) >= 2:
+            basis = nmf.components_
+            abundance = nnls(basis.T, np.maximum(nmf_input[0], 0),
+                             maxiter=max(30, 10 * len(basis)))[0][None]
         else:
             abundance = nmf.transform(np.clip(nmf_input, 0.0, None)).astype(np.float32)
 
@@ -172,23 +178,25 @@ class FOVSUFMNetONNXPredictor:
             for column, class_id in enumerate(prior_model.classes_):
                 prior[:, int(class_id)] = raw[:, column]
 
-        return (
+        outputs = (
             np.ascontiguousarray(spectrum[:, None], dtype=np.float32),
             np.ascontiguousarray(abundance, dtype=np.float32),
             np.ascontiguousarray(prior, dtype=np.float32),
         )
+        if self.artifact.get("physical_gate", False):
+            residual = np.linalg.norm(nmf_input - abundance @ basis) / (np.linalg.norm(nmf_input) + 1e-8)
+            contribution = abundance[0] * np.linalg.norm(basis, axis=1)
+            concentration = contribution.max() / max(contribution.sum(), 1e-12)
+            outputs += (np.asarray([[residual, concentration]], dtype=np.float32),)
+        return outputs
 
     def predict(self, image_path: str | Path, spectrum_path: str | Path) -> dict:
         image = self._preprocess_image(image_path)
-        spectrum, abundance, prior = self._preprocess_spectrum(spectrum_path)
+        spectral_inputs = self._preprocess_spectrum(spectrum_path)
+        names = ["spectrum", "abundance", "spectral_prior", "spectral_phys_cues"]
         probabilities = self.session.run(
             ["probabilities"],
-            {
-                "image": image,
-                "spectrum": spectrum,
-                "abundance": abundance,
-                "spectral_prior": prior,
-            },
+            {"image": image, **dict(zip(names, spectral_inputs))},
         )[0][0]
         predicted_index = int(np.argmax(probabilities))
         return {

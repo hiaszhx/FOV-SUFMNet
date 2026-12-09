@@ -39,6 +39,8 @@ def read_spectrum_csv(
 
     axis = df[axis_col].to_numpy(dtype=np.float64)
     intensity = df[value_col].to_numpy(dtype=np.float64)
+    finite = np.isfinite(axis) & np.isfinite(intensity)
+    axis, intensity = axis[finite], intensity[finite]
 
     order = np.argsort(axis)
     axis = axis[order]
@@ -54,6 +56,8 @@ def crop_range(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Restrict the spectrum to ``[range_min, range_max]`` (inclusive)."""
     mask = (axis >= range_min) & (axis <= range_max)
+    if np.count_nonzero(mask) < 2:
+        raise ValueError(f"insufficient spectral points inside [{range_min}, {range_max}]")
     return axis[mask], intensity[mask]
 
 
@@ -75,6 +79,8 @@ def align_to_reference(
         axis, reference_axis, atol=tolerance
     ):
         return intensity.astype(np.float64), False
+    if axis[0] > reference_axis[0] + tolerance or axis[-1] < reference_axis[-1] - tolerance:
+        raise ValueError("spectrum does not cover the training reference range")
     aligned = np.interp(reference_axis, axis, intensity)
     return aligned.astype(np.float64), True
 

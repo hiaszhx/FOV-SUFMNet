@@ -14,6 +14,7 @@ import torch
 
 from ..config import Config
 from ..train.datamodule import build_dataset
+from ..train.inference import model_inputs, calibrated_probability
 from ..utils.logging import get_logger
 from ..utils.paths import resolve_path
 from .feature_maps import FeatureMapExtractor, save_feature_maps
@@ -48,6 +49,7 @@ def generate_visualizations(
     test_df: pd.DataFrame,
     device: str,
     seed: int,
+    prior_alpha: float = 1.0,
 ) -> None:
     """Produce feature maps, Grad-CAM overlays, and spectral plots."""
     classes = list(cfg.data.classes)
@@ -69,12 +71,10 @@ def generate_visualizations(
     with torch.no_grad():
         for i in range(len(ds)):
             s = ds[i]
-            logits = model(
-                image=s["image"].unsqueeze(0).to(device),
-                spectrum=s["spectrum"].unsqueeze(0).to(device),
-                abundance=s["abundance"].unsqueeze(0).to(device),
-            )
-            y_pred[i] = int(logits.argmax(1).item())
+            inputs = model_inputs(model, s, device, single=True)
+            logits = model(**inputs)
+            prob = calibrated_probability(logits.softmax(1), inputs.get("spectral_prior"), prior_alpha)
+            y_pred[i] = int(prob.argmax(1).item())
             if band_attn is not None and band_attn.last_weights is not None:
                 w = band_attn.last_weights[0].cpu().numpy()
                 attn_sum = w if attn_sum is None else attn_sum + w
@@ -93,13 +93,11 @@ def generate_visualizations(
         s = ds[idx]
         sid = s["sample_id"]
         tag = "correct" if correct else f"wrong_as_{classes[y_pred[idx]]}"
-        image = s["image"].unsqueeze(0).to(device)
-        spectrum = s["spectrum"].unsqueeze(0).to(device)
-        abundance = s["abundance"].unsqueeze(0).to(device)
+        inputs = model_inputs(model, s, device, single=True)
 
         extractor = FeatureMapExtractor(model, layer_names)
         with torch.no_grad():
-            model(image=image, spectrum=spectrum, abundance=abundance)
+            model(**inputs)
         for lname in layer_names:
             if lname in extractor.activations:
                 short = lname.split(".")[-1]
@@ -112,10 +110,10 @@ def generate_visualizations(
                 )
         extractor.remove()
 
+        cam_engine = None
         try:
             cam_engine = GradCAM(model, model.image_encoder.last_conv, mode=gradcam_mode)
-            cam = cam_engine(image, spectrum, abundance, target_class=int(y_true[idx]))
-            cam_engine.remove()
+            cam = cam_engine(**inputs, target_class=int(y_true[idx]))
             save_gradcam_overlay(
                 s["image"][0].cpu().numpy(),
                 cam,
@@ -125,6 +123,9 @@ def generate_visualizations(
             )
         except Exception as exc:  # pragma: no cover - encoder may lack last_conv
             logger.warning("Grad-CAM skipped for %s: %s", sid, exc)
+        finally:
+            if cam_engine is not None:
+                cam_engine.remove()
 
         if pipeline.abundance_dim > 0:
             save_abundance_bar(

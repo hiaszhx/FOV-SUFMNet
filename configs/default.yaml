@@ -93,6 +93,8 @@ augmentation:
 
 band_selection:
   enabled: true
+  # The random-split paired-interval study also supports interval_relieff,
+  # roi_interval, and the within-class control roi_interval_shuffled.
   method: chi2
   candidate_methods: ["none", "pca", "chi2", "mutual_info", "learnable_attention", "chi2_attention"]
   top_k: 660
@@ -122,8 +124,11 @@ spectral_prior:
 model:
   name: fov_sufmnet
   image_encoder: lightweight_resnet_cbam
+  roi_detail: none                 # none, center, periphery (64 x 64 grayscale input)
+  roi_phase_average: false         # pool the 4 x 4 stride phases before image/spectrum fusion
   spectral_encoder: cnn1d_transformer
   fusion: gated_cross_attention
+  spectral_phys_decomp: false
   feature_dim: 256
   dropout: 0.3
   use_band_attention: true
@@ -145,11 +150,10 @@ calibration:
     candidate_selection: mean_normalized_entropy
     assignment: source_prior_constrained
 
-# Paper main result: three complementary, independently deployable probability
-# streams are fused with fixed weights for every sample.  The rule never uses
-# companion samples, target-batch statistics, class quotas, or metadata.
+# Historical multi-stream configuration. The standard-stream study uses a single
+# neural model with a frozen spectral prior for each independent prediction.
 style_crossfit:
-  enabled: true
+  enabled: false
   standard_tag: scf_standard
   mixstyle_tag: scf_mixstyle
   crossfit_folds: 5
@@ -178,6 +182,7 @@ train:
   # Optional small-sample representation regularizers.  Keep at zero for the
   # published baseline; enable one factor at a time in controlled experiments.
   supervised_contrastive_weight: 0.0
+  phys_reg_weight: 0.0
   cross_modal_contrastive_weight: 0.0
   contrastive_temperature: 0.1
   num_workers: 0

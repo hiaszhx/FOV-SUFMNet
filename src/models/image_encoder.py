@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 class MixStyle(nn.Module):
@@ -176,6 +177,34 @@ class ResBlock(nn.Module):
         return self.relu(out + identity)
 
 
+class LocalDetailResidual(nn.Module):
+    """Project the signed change in shared shallow features after smoothing one ROI patch."""
+
+    def __init__(self, location: str, feature_dim: int):
+        super().__init__()
+        self.origin = {"center": 24, "periphery": 8}[location]
+        axis = torch.arange(-4, 5, dtype=torch.float32)
+        gaussian = torch.softmax(-axis.square() / 8, dim=0)
+        self.register_buffer("kernel", (gaussian[:, None] * gaussian[None, :])[None, None])
+        edge = torch.hann_window(18, periodic=False)[1:-1]
+        taper = edge[:, None] * edge[None, :]
+        self.register_buffer("taper", taper / taper.max())
+        # Zero initialization preserves the baseline prediction and its random initialization.
+        self.weight = nn.Parameter(torch.zeros(feature_dim, 32 * 2 * 2))
+
+    def forward(self, image, stem_weight):
+        lo, hi = self.origin, self.origin + 16
+        core = image[:, :, lo:hi, lo:hi]
+        blurred = F.conv2d(image[:, :, lo-4:hi+4, lo-4:hi+4], self.kernel)
+        change = F.pad(self.taper * (blurred - core), (1, 1, 1, 1))
+        # One pixel of real context yields the same 3x3 responses as the full ROI.
+        patch = image[:, :, lo-1:hi+1, lo-1:hi+1]
+        original = F.relu(F.conv2d(patch, stem_weight))
+        smooth = F.relu(F.conv2d(patch + change, stem_weight))
+        detail = F.avg_pool2d(original - smooth, 8).flatten(1)
+        return F.linear(detail, self.weight)
+
+
 class LightweightResNetEncoder(nn.Module):
     def __init__(
         self,
@@ -185,6 +214,7 @@ class LightweightResNetEncoder(nn.Module):
         mixstyle_enabled: bool = False,
         mixstyle_p: float = 0.5,
         mixstyle_alpha: float = 0.1,
+        roi_detail: str = "none",
     ):
         super().__init__()
         self.stem = nn.Sequential(
@@ -216,6 +246,7 @@ class LightweightResNetEncoder(nn.Module):
         self.gap = nn.AdaptiveAvgPool2d(1)
         self.head = nn.Linear(128, feature_dim)
         self.feature_dim = feature_dim
+        self.detail = LocalDetailResidual(roi_detail, feature_dim) if roi_detail != "none" else None
 
     @property
     def last_conv(self) -> nn.Module:
@@ -223,6 +254,7 @@ class LightweightResNetEncoder(nn.Module):
         return self.stage3.conv2
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        detail = self.detail(x, self.stem[0].weight) if self.detail is not None else None
         x = self.stem(x)
         x = self.stage1(x)
         x = self.mixstyle1(x)
@@ -231,4 +263,5 @@ class LightweightResNetEncoder(nn.Module):
         x = self.stage3(x)
         x = self.attn(x)
         x = self.gap(x).flatten(1)
-        return self.head(x)
+        feature = self.head(x)
+        return feature if detail is None else feature + detail

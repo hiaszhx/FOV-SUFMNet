@@ -38,10 +38,10 @@ class GradCAM:
         self._fwd.remove()
         self._bwd.remove()
 
-    def __call__(self, image, spectrum, abundance, target_class: int) -> np.ndarray:
+    def __call__(self, image, spectrum, abundance, target_class: int, **kwargs) -> np.ndarray:
         self.model.eval()
         self.model.zero_grad()
-        logits = self.model(image=image, spectrum=spectrum, abundance=abundance)
+        logits = self.model(image=image, spectrum=spectrum, abundance=abundance, **kwargs)
         score = logits[:, target_class].sum()
         score.backward(retain_graph=False)
 

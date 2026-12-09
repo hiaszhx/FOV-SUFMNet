@@ -11,6 +11,14 @@ from sklearn.decomposition import NMF
 from scipy.optimize import nnls
 
 
+def reconstruction_cues(x: np.ndarray, abundance: np.ndarray, basis: np.ndarray) -> np.ndarray:
+    """Relative residual and largest scale-invariant endmember contribution."""
+    residual = np.linalg.norm(x - abundance @ basis, axis=1) / (np.linalg.norm(x, axis=1) + 1e-8)
+    contribution = abundance * np.linalg.norm(basis, axis=1)
+    concentration = contribution.max(axis=1) / np.maximum(contribution.sum(axis=1), 1e-12)
+    return np.column_stack((residual, concentration)).astype(np.float32)
+
+
 class SpectralUnmixer:
     """Thin wrapper around scikit-learn NMF with stored endmembers."""
 

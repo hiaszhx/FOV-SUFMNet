@@ -28,6 +28,7 @@ from src.train.datamodule import (  # noqa: E402
     make_splits,
 )
 from src.train.trainer import Trainer, evaluate  # noqa: E402
+from src.train.inference import calibrated_probability
 from src.train.metrics import compute_metrics, plot_confusion_matrix  # noqa: E402
 from src.train.profiling import profile_model  # noqa: E402
 from src.utils.logging import get_logger  # noqa: E402
@@ -52,8 +53,8 @@ def _tag_suffix(cfg) -> str:
     return f"_{tag}" if tag else ""
 
 
-def _sample_inputs_from_batch(sample: dict, device: str) -> tuple:
-    return (
+def _sample_inputs_from_batch(sample: dict, device: str, physics: bool = False) -> tuple:
+    inputs = (
         sample["image"].unsqueeze(0).to(device),
         sample["image_stats"].unsqueeze(0).to(device)
         if "image_stats" in sample
@@ -67,6 +68,9 @@ def _sample_inputs_from_batch(sample: dict, device: str) -> tuple:
         if "context" in sample
         else None,
     )
+    if physics:
+        inputs += (False, sample["spectral_phys_cues"].unsqueeze(0).to(device))
+    return inputs
 
 
 def _collect_prior_prob(loader) -> np.ndarray:
@@ -82,10 +86,7 @@ def _collect_prior_prob(loader) -> np.ndarray:
 def _fuse_deep_and_prior(deep_prob: np.ndarray, prior_prob: np.ndarray, alpha: float) -> np.ndarray:
     if prior_prob.size == 0 or prior_prob.shape != deep_prob.shape:
         return deep_prob
-    prior = np.clip(prior_prob, 1e-6, 1.0)
-    prior = prior / prior.sum(axis=1, keepdims=True)
-    fused = alpha * deep_prob + (1.0 - alpha) * prior
-    return fused / fused.sum(axis=1, keepdims=True)
+    return calibrated_probability(deep_prob, prior_prob, alpha)
 
 
 def _select_prior_fusion_alpha(cfg, val_metrics: dict, val_prior: np.ndarray) -> float:
@@ -224,6 +225,7 @@ def run_seed(cfg, df, seed, device, save_artifacts: bool, save_checkpoints: bool
         num_bands=pipeline.spectrum_dim,
         abundance_dim=pipeline.abundance_dim,
         spectral_prior_dim=pipeline.spectral_prior_dim,
+        pipeline=pipeline,
     )
     logger.info(
         "seed %d | train=%d val=%d test=%d | bands=%d abundance=%d",
@@ -290,7 +292,7 @@ def run_seed(cfg, df, seed, device, save_artifacts: bool, save_checkpoints: bool
         # Efficiency metrics (params / FLOPs / inference latency).
         try:
             sample = test_ds[0]
-            sample_inputs = _sample_inputs_from_batch(sample, device)
+            sample_inputs = _sample_inputs_from_batch(sample, device, model.fusion_name == "physics_gated_cross_attention")
             eff = profile_model(model, sample_inputs, device)
             eff_row = {
                 "model": cfg.model.name,
@@ -313,7 +315,7 @@ def run_seed(cfg, df, seed, device, save_artifacts: bool, save_checkpoints: bool
         # Interpretability runs on the in-memory model, independent of checkpoint saving.
         if visualize:
             try:
-                generate_visualizations(cfg, model, pipeline, splits["test"], device, seed)
+                generate_visualizations(cfg, model, pipeline, splits["test"], device, seed, prior_alpha=alpha)
             except Exception as exc:
                 logger.warning("Visualization failed (continuing): %s", exc)
 

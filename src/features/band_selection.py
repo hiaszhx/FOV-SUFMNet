@@ -12,6 +12,7 @@ from __future__ import annotations
 import numpy as np
 from sklearn.decomposition import PCA
 from sklearn.feature_selection import chi2, mutual_info_classif
+from .paired_intervals import METHODS as INTERVAL_METHODS, score_intervals
 
 
 class BandSelector:
@@ -34,13 +35,14 @@ class BandSelector:
     @property
     def is_index_based(self) -> bool:
         return self.method in ("none", "chi2", "mutual_info", "chi2_attention",
-                               "learnable_attention")
+                               "learnable_attention") or self.method in INTERVAL_METHODS
 
     def fit(
         self,
         x_minmax: np.ndarray,
         y: np.ndarray,
         x_snv: np.ndarray | None = None,
+        *, axis=None, roi_descriptors=None,
     ) -> "BandSelector":
         """Fit the selector.
 
@@ -61,6 +63,11 @@ class BandSelector:
             scores = np.nan_to_num(scores, nan=0.0)
             self.scores_ = scores
             self.selected_indices_ = np.sort(np.argsort(scores)[::-1][:k])
+        elif self.method in INTERVAL_METHODS:
+            if x_snv is None or axis is None or len(axis) != b or k < 1:
+                raise ValueError("interval selection needs aligned SNV spectra, a native axis and a positive budget")
+            (self.selected_indices_, self.scores_, self.interval_scores_,
+             self.roi_permutation_) = score_intervals(x_snv, y, axis, k, self.seed, self.method, roi_descriptors)
         elif self.method == "mutual_info":
             feats = x_snv if x_snv is not None else x_minmax
             scores = mutual_info_classif(feats, y, random_state=self.seed)

@@ -30,6 +30,7 @@ class PairedInfraredSpectralDataset(Dataset):
         image_augmenter=None,
         spectrum_augmenter=None,
         roi_size: int | None = None,
+        spectral_phys_cues: np.ndarray | None = None,
     ):
         assert len(df) == len(spectrum) == len(abundance), "row count mismatch"
         self.df = df.reset_index(drop=True)
@@ -38,7 +39,9 @@ class PairedInfraredSpectralDataset(Dataset):
         if spectral_prior is None:
             spectral_prior = np.zeros((len(df), 0), dtype=np.float32)
         self.spectral_prior = spectral_prior.astype(np.float32)
+        self.spectral_phys_cues = spectral_phys_cues
         self.cfg = cfg
+        self.roi_cache = {} if cfg.get("train", {}).get("cache_rois", False) else None
         self.train = train
         self.image_augmenter = image_augmenter
         self.spectrum_augmenter = spectrum_augmenter
@@ -74,9 +77,12 @@ class PairedInfraredSpectralDataset(Dataset):
         return stats
 
     def _load_image(self, path) -> tuple[np.ndarray, np.ndarray]:
-        img = load_grayscale(resolve_path(path))
-        main_roi = crop_center_roi(img, roi_size=self.roi_size)
         if not self.multi_scale_enabled:
+            main_roi = self.roi_cache.get(path) if self.roi_cache is not None else None
+            if main_roi is None:
+                main_roi = crop_center_roi(load_grayscale(resolve_path(path)), roi_size=self.roi_size)
+                if self.roi_cache is not None:
+                    self.roi_cache[path] = main_roi
             if self.train and self.image_augmenter is not None:
                 main_roi = self.image_augmenter(main_roi)
             main_roi = resize_image(main_roi, self.resize_to)
@@ -90,7 +96,7 @@ class PairedInfraredSpectralDataset(Dataset):
         # derive all nested views from it. Independent random transforms per
         # channel would destroy the pixel correspondence between FOV scales.
         outer_size = max(self.multi_scale_sizes)
-        outer_roi = crop_center_roi(img, roi_size=outer_size)
+        outer_roi = crop_center_roi(load_grayscale(resolve_path(path)), roi_size=outer_size)
         if self.train and self.image_augmenter is not None:
             outer_roi = self.image_augmenter(outer_roi)
 
@@ -164,6 +170,8 @@ class PairedInfraredSpectralDataset(Dataset):
         label = torch.tensor(int(row["label_id"]), dtype=torch.long)
 
         return {
+            **({"spectral_phys_cues": torch.from_numpy(self.spectral_phys_cues[idx])}
+               if self.spectral_phys_cues is not None else {}),
             "image": image,
             "image_stats": image_stats,
             "context": context,

@@ -31,6 +31,14 @@ def ensure_parent(path: str | Path) -> Path:
     return p
 
 
+def checkpoint_suffix(checkpoint: dict) -> str:
+    """Match the split and preprocessor to legacy folds or tagged standard runs."""
+    if checkpoint.get("fold") is not None:
+        return f"_fold{int(checkpoint['fold'])}"
+    tag = checkpoint.get("artifact_tag", "")
+    return f"_{tag}" if tag else ""
+
+
 def select_device(requested: str = "auto") -> str:
     """Resolve a device string. ``auto`` -> cuda if available else cpu."""
     try:

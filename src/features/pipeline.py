@@ -28,7 +28,8 @@ from ..data.spectrum_io import align_to_reference, crop_range, read_spectrum_csv
 from ..utils.logging import get_logger
 from ..utils.paths import ensure_dir, resolve_path
 from .band_selection import BandSelector
-from .unmixing import SpectralUnmixer
+from .paired_intervals import roi_descriptor
+from .unmixing import SpectralUnmixer, reconstruction_cues
 
 logger = get_logger()
 
@@ -45,6 +46,7 @@ class SplitArrays:
     abundance: np.ndarray  # [N, n_components]
     spectral_prior: np.ndarray  # [N, num_classes] train-only spectral prior probabilities
     sample_id: list[str] = field(default_factory=list)
+    spectral_phys_cues: np.ndarray | None = None
 
 
 class PreprocessPipeline:
@@ -144,9 +146,13 @@ class PreprocessPipeline:
 
         # Band selection.
         method = self.bs_method if self.bs_enabled else "none"
+        descriptors = None
+        if method in ("roi_interval", "roi_interval_shuffled"):
+            descriptors = np.stack([roi_descriptor(path, int(self.cfg.image.roi_size))
+                                    for path in train_df.image_path])
         self.band_selector_ = BandSelector(
             method=method, top_k=self.top_k, seed=self.seed
-        ).fit(full_minmax, y, x_snv=full_snv)
+        ).fit(full_minmax, y, x_snv=full_snv, axis=self.reference_axis_, roi_descriptors=descriptors)
 
         if self.band_selector_.is_index_based and self.reference_axis_ is not None:
             idx = self.band_selector_.selected_indices_
@@ -184,7 +190,9 @@ class PreprocessPipeline:
         )
         return self
 
-    def transform(self, df: pd.DataFrame) -> SplitArrays:
+    def transform(self, df: pd.DataFrame, *, training: bool = False,
+                  physical_cues: bool = False) -> SplitArrays:
+        """Transform observations with fixed assets; request NMF cues for a physics-gated consumer."""
         assert self.band_selector_ is not None, "pipeline not fitted"
         full_minmax, full_snv, ids = self._load_full(df)
 
@@ -200,13 +208,19 @@ class PreprocessPipeline:
         else:
             abundance = np.zeros((len(df), self.n_components), dtype=np.float64)
 
-        spectral_prior = self._transform_spectral_prior(spectrum, abundance, ids, df)
+        spectral_prior = self._transform_spectral_prior(spectrum, abundance, ids, df, training)
+        cues = None
+        if physical_cues:
+            if self.unmixer_ is None:
+                raise ValueError("physical reliability cues require a fitted NMF basis")
+            cues = reconstruction_cues(nmf_input, abundance, self.unmixer_.endmembers_)
 
         return SplitArrays(
             spectrum=spectrum.astype(np.float32),
             abundance=abundance.astype(np.float32),
             spectral_prior=spectral_prior.astype(np.float32),
             sample_id=ids,
+            spectral_phys_cues=cues,
         )
 
     def _prior_features(
@@ -306,25 +320,16 @@ class PreprocessPipeline:
         abundance: np.ndarray,
         sample_ids: list[str],
         df: pd.DataFrame,
+        training: bool,
     ) -> np.ndarray:
         if not self.prior_enabled:
             return np.zeros((len(sample_ids), 0), dtype=np.float64)
         assert self.spectral_prior_ is not None, "spectral prior not fitted"
 
-        out = np.zeros((len(sample_ids), self.num_classes), dtype=np.float64)
-        missing = []
-        for i, sid in enumerate(sample_ids):
-            prior = self.spectral_prior_oof_.get(str(sid))
-            if prior is None:
-                missing.append(i)
-            else:
-                out[i] = prior
-        if missing:
-            x = self._prior_features(
-                spectrum[missing], abundance[missing], df.iloc[missing]
-            )
-            out[np.asarray(missing)] = self._aligned_prior_proba(self.spectral_prior_, x)
-        return out
+        if training:
+            return np.asarray([self.spectral_prior_oof_[str(sid)] for sid in sample_ids])
+        x = self._prior_features(spectrum, abundance, df)
+        return self._aligned_prior_proba(self.spectral_prior_, x)
 
     # ----- introspection ----------------------------------------------------
     @property

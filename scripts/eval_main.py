@@ -16,15 +16,16 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.config import load_config  # noqa: E402
+from src.config import deep_update, load_config  # noqa: E402
 from src.data.build_metadata import load_metadata  # noqa: E402
 from src.features.pipeline import PreprocessPipeline  # noqa: E402
 from src.models.build import build_model  # noqa: E402
 from src.train.datamodule import build_dataset, build_loader, make_splits  # noqa: E402
 from src.train.trainer import evaluate  # noqa: E402
+from src.train.inference import inference_precision  # noqa: E402
 from src.train.metrics import plot_confusion_matrix  # noqa: E402
 from src.utils.logging import get_logger  # noqa: E402
-from src.utils.paths import ensure_dir, resolve_path, select_device  # noqa: E402
+from src.utils.paths import checkpoint_suffix, ensure_dir, resolve_path, select_device  # noqa: E402
 
 logger = get_logger()
 
@@ -41,6 +42,7 @@ def main() -> None:
     device = select_device(cfg.project.device)
 
     ckpt = torch.load(resolve_path(args.checkpoint), map_location=device, weights_only=False)
+    cfg = deep_update(cfg, ckpt.get("config", {}))
     seed = int(ckpt.get("seed", cfg.project.seed))
     fold = ckpt.get("fold")
     num_bands = int(ckpt["num_bands"])
@@ -50,7 +52,7 @@ def main() -> None:
     cfg.model.use_context = context_dim > 0
 
     cache_dir = Path(resolve_path(cfg.output.cache))
-    suffix = f"_fold{int(fold)}" if fold is not None else ""
+    suffix = checkpoint_suffix(ckpt)
     pipeline_path = cache_dir / f"pipeline_seed{seed}{suffix}.joblib"
     pipeline = PreprocessPipeline.load(pipeline_path)
 
@@ -78,7 +80,9 @@ def main() -> None:
     model.load_state_dict(ckpt["model_state"])
     model.to(device)
 
-    metrics = evaluate(model, test_loader, device, int(cfg.data.num_classes))
+    with inference_precision(device):
+        metrics = evaluate(model, test_loader, device, int(cfg.data.num_classes),
+                           prior_alpha=float(ckpt.get("prior_alpha", 1.0)))
     logger.info(
         "TEST | acc %.4f | precision %.4f | recall %.4f | f1 %.4f | auc %.4f",
         metrics["accuracy"],

@@ -13,6 +13,7 @@ from ..config import Config
 from ..utils.logging import get_logger
 from ..utils.paths import ensure_parent
 from .metrics import compute_metrics
+from .inference import model_inputs, calibrated_probability
 
 logger = get_logger()
 
@@ -108,31 +109,19 @@ def _build_scheduler(optimizer, cfg: Config):
 
 
 @torch.no_grad()
-def evaluate(model, loader, device, num_classes: int) -> dict:
+def evaluate(model, loader, device, num_classes: int, *, prior_alpha=None, collect_physics=False) -> dict:
     model.eval()
     all_true, all_pred, all_prob = [], [], []
+    physics = []
     for batch in loader:
-        image = batch["image"].to(device)
-        image_stats = batch.get("image_stats")
-        if image_stats is not None:
-            image_stats = image_stats.to(device)
-        context = batch.get("context")
-        if context is not None:
-            context = context.to(device)
-        spectrum = batch["spectrum"].to(device)
-        abundance = batch["abundance"].to(device)
-        spectral_prior = batch.get("spectral_prior")
-        if spectral_prior is not None:
-            spectral_prior = spectral_prior.to(device)
-        logits = model(
-            image=image,
-            image_stats=image_stats,
-            spectrum=spectrum,
-            abundance=abundance,
-            spectral_prior=spectral_prior,
-            context=context,
-        )
+        inputs = model_inputs(model, batch, device)
+        logits = model(**inputs)
         prob = torch.softmax(logits, dim=1)
+        if prior_alpha is not None:
+            prob = calibrated_probability(prob, inputs.get("spectral_prior"), prior_alpha)
+        if collect_physics:
+            fusion = model.fusion
+            physics.append(torch.cat((fusion.last_phys_cues, fusion.last_modal_weight), dim=1).cpu().numpy())
         pred = prob.argmax(dim=1)
         all_true.append(batch["label"].numpy())
         all_pred.append(pred.cpu().numpy())
@@ -144,6 +133,8 @@ def evaluate(model, loader, device, num_classes: int) -> dict:
     metrics["_y_true"] = y_true
     metrics["_y_pred"] = y_pred
     metrics["_y_prob"] = y_prob
+    if physics:
+        metrics["_physics"] = np.concatenate(physics)
     return metrics
 
 
@@ -180,6 +171,12 @@ class Trainer:
         self.scheduler = _build_scheduler(self.optimizer, cfg)
         self.epochs = int(cfg.train.epochs)
         self.patience = int(cfg.train.get("early_stopping_patience", 0))
+        self.phys_reg_weight = float(cfg.train.get("phys_reg_weight", 0))
+        if self.phys_reg_weight < 0:
+            raise ValueError("phys_reg_weight must be nonnegative")
+        if self.phys_reg_weight and (getattr(model, "fusion_name", None) != "physics_gated_cross_attention"
+                                     or getattr(model, "modality", None) != "both"):
+            raise ValueError("phys_reg_weight requires a bimodal physics_gated_cross_attention model")
         self.contrastive_weight = float(
             cfg.train.get("supervised_contrastive_weight", 0.0)
         )
@@ -199,40 +196,28 @@ class Trainer:
         self.model.train()
         total, count = 0.0, 0
         for batch in loader:
-            image = batch["image"].to(self.device)
-            image_stats = batch.get("image_stats")
-            if image_stats is not None:
-                image_stats = image_stats.to(self.device)
-            context = batch.get("context")
-            if context is not None:
-                context = context.to(self.device)
-            spectrum = batch["spectrum"].to(self.device)
-            abundance = batch["abundance"].to(self.device)
-            spectral_prior = batch.get("spectral_prior")
-            if spectral_prior is not None:
-                spectral_prior = spectral_prior.to(self.device)
+            inputs = model_inputs(self.model, batch, self.device)
             labels = batch["label"].to(self.device)
 
             self.optimizer.zero_grad()
             need_features = (
                 self.contrastive_weight > 0.0
                 or self.cross_modal_contrastive_weight > 0.0
+                or self.phys_reg_weight > 0.0
             )
-            model_out = self.model(
-                image=image,
-                image_stats=image_stats,
-                spectrum=spectrum,
-                abundance=abundance,
-                spectral_prior=spectral_prior,
-                context=context,
-                return_features=need_features,
-            )
+            model_out = self.model(**inputs, return_features=True) if need_features else self.model(**inputs)
             if need_features:
                 logits, features = model_out
             else:
                 logits = model_out
                 features = {}
             loss = self.criterion(logits, labels)
+            if self.phys_reg_weight:
+                scr, _, residual, concentration = features["phys_cues"].unbind(1)
+                image_score = scr / (1 + scr)
+                spectral_score = concentration / (1 + residual)
+                target = (image_score + 1e-6) / (image_score + spectral_score + 2e-6)
+                loss = loss + self.phys_reg_weight * F.mse_loss(features["image_weight"], target.detach())
             if self.contrastive_weight > 0.0:
                 loss = loss + self.contrastive_weight * supervised_contrastive_loss(
                     features["fused"], labels, self.contrastive_temperature
@@ -257,6 +242,12 @@ class Trainer:
             count += labels.size(0)
         return total / max(count, 1)
 
+    def train_epoch(self, train_loader):
+        loss = self._train_one_epoch(train_loader)
+        if self.scheduler is not None:
+            self.scheduler.step()
+        return loss
+
     def fit(self, train_loader, val_loader, selection_metrics_fn=None) -> dict:
         """Train and restore the best validation checkpoint.
 
@@ -267,9 +258,7 @@ class Trainer:
         """
         epochs_no_improve = 0
         for epoch in range(1, self.epochs + 1):
-            loss = self._train_one_epoch(train_loader)
-            if self.scheduler is not None:
-                self.scheduler.step()
+            loss = self.train_epoch(train_loader)
             val_metrics = evaluate(
                 self.model, val_loader, self.device, self.num_classes
             )

@@ -8,7 +8,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from ..config import Config
+from ..config import Config, deep_update
 from ..data.augment import build_augmenters
 from ..models.build import build_model
 from ..models.single_modal import build_single_modal
@@ -61,6 +61,8 @@ def train_eval_dl(
     baseline instead of the main fusion model. The returned dict also includes
     ``params`` (trainable parameter count).
     """
+    if fusion is not None:
+        cfg = deep_update(cfg, {"model": {"fusion": fusion}})
     if splits is None or pipeline is None:
         splits, pipeline = prepare(cfg, df, seed)
 
@@ -93,6 +95,7 @@ def train_eval_dl(
             num_bands=pipeline.spectrum_dim,
             abundance_dim=pipeline.abundance_dim,
             spectral_prior_dim=pipeline.spectral_prior_dim,
+            pipeline=pipeline,
             modality=modality,
             fusion=fusion,
         )
